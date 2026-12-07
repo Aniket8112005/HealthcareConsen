@@ -1,0 +1,133 @@
+# CareLedger
+## Blockchain-Based Patient Consent and EHR Access Audit Demo
+
+CareLedger is a local academic prototype that demonstrates how a patient can grant or revoke a doctor's access to a synthetic health record. The system checks permission before returning a record and records consent and access activity for review.
+
+> **Demo only:** Use synthetic data. This prototype is not designed for real patient information or clinical use.
+
+## Features
+
+- Create a synthetic, FHIR-inspired diagnostic report.
+- Encrypt the report and store it in local SQLite.
+- Register a record fingerprint on a local Ethereum-compatible blockchain.
+- Grant access to the demo doctor for a selected purpose and time limit.
+- Check, expire, or revoke permission.
+- Verify the record fingerprint before returning the report.
+- View current-chain records and an access audit history.
+- View access results in a readable summary, with transaction details available separately.
+
+## Architecture
+
+- **Frontend:** React and Vite. Provides the home page and separate record, permission, and access screens.
+- **Backend:** Python, FastAPI, Web3.py, and SQLite. Encrypts records, checks permissions, and communicates with the contract.
+- **Smart contract:** Solidity `PatientConsent`. Stores record fingerprints and consent decisions on the local chain.
+- **Storage:** The encrypted report is stored locally. The blockchain stores consent decisions and record fingerprints, not the readable report.
+
+## Run locally
+
+Open separate terminals from the project folder, `D:\Solidity\HealthcareConsen`.
+
+### First-time setup
+
+Install Node.js, Python, and Git first. From the project folder, install the dependencies:
+
+Copy backend/.env.example to backend/.env. After deploying the contract on your own local Hardhat chain, put that deployment’s address in CONTRACT_ADDRESS. Fill in the other values using your own local Hardhat development accounts and a locally generated encryption key. Never commit or share backend/.env.
+
+```bash
+npm install
+cd frontend
+npm install
+cd ../backend
+python -m venv .venv
+source .venv/Scripts/activate
+python -m pip install --upgrade pip
+python -m pip install fastapi "uvicorn[standard]" web3 cryptography python-dotenv
+cd ..
+
+### 1. Start the local blockchain
+
+```bash
+npx hardhat node
+```
+
+Keep this terminal open. The local chain is held in memory and resets when the node stops.
+
+### 2. Compile and deploy the contract
+
+In a second terminal:
+
+```bash
+cd /d/Solidity/HealthcareConsen
+npx hardhat build
+npx hardhat ignition deploy ignition/modules/PatientConsent.ts --network localhost
+```
+
+Copy the deployed address printed by Ignition into `CONTRACT_ADDRESS` in `backend/.env`. The backend also requires `RPC_URL`, `PATIENT_PRIVATE_KEY`, `DOCTOR_PRIVATE_KEY`, and `RECORD_ENCRYPTION_KEY`. Keep these local in `.env`; never commit or share their values. Use only local Hardhat development accounts.
+
+If the Hardhat node stops or the computer restarts, deploy again and update `CONTRACT_ADDRESS`. Records from the previous chain session are no longer valid on the new chain. Create fresh sample records after redeployment.
+
+### 3. Start the backend
+
+In a third Git Bash terminal:
+
+```bash
+cd /d/Solidity/HealthcareConsen/backend
+source .venv/Scripts/activate
+uvicorn main:app --reload --port 8000
+```
+
+The API documentation is available at [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs).
+
+### 4. Start the frontend
+
+In a fourth terminal:
+
+```bash
+cd /d/Solidity/HealthcareConsen/frontend
+npm run dev
+```
+
+Open the local address Vite prints, usually [http://localhost:5173/](http://localhost:5173/).
+
+## Main API routes
+
+| Method | Route | Purpose |
+|---|---|---|
+| GET | `/api/health` | Check API and blockchain connection |
+| POST | `/api/records` | Encrypt and register a synthetic record |
+| GET | `/api/records` | List records registered on the current chain |
+| POST | `/api/consents` | Grant permission |
+| GET | `/api/consents/status` | Check permission and expiry |
+| POST | `/api/consents/revoke` | Revoke permission |
+| POST | `/api/access` | Check permission and return the record only when allowed |
+| GET | `/api/audit` | View activity and contract events |
+
+## Performance evaluation
+
+The following five-run measurements were collected on a local Hardhat chain. Write-operation times include the local API and transaction confirmation. For five samples, the reported p95 equals the slowest observed sample; it should be treated as the observed maximum rather than a stable percentile.
+
+| Operation | Average time | Observed maximum | Average gas |
+|---|---:|---:|---:|
+| Create record | 62.70 ms | 69.51 ms | 91,117 |
+| Grant permission | 61.26 ms | 67.08 ms | 52,524 |
+| Check permission status | 33.00 ms | 37.49 ms | — |
+| Allowed access | 85.15 ms | 97.10 ms | 29,535 |
+| Revoke permission | 51.76 ms | 62.49 ms | 34,785 |
+| Denied access | 63.12 ms | 73.75 ms | 29,413 |
+
+A separate 200-iteration comparison measured a temporary in-memory SQLite permission lookup at 0.0299 ms average and a local Hardhat contract view at 10.1820 ms average. The SQLite lookup is a simple local baseline; this is not an end-to-end production comparison. The blockchain view adds local RPC latency while providing a verifiable contract-based permission decision.
+
+Detailed results are saved in `backend/data/benchmark_results.csv` and `backend/data/consent_baseline.csv`. To repeat either measurement, keep the local chain and backend running, activate the backend virtual environment, and run `python benchmark.py` or `python consent_baseline.py` from the `backend` folder.
+
+## Limitations and safe use
+
+- This is a local academic prototype using a Hardhat development chain, not a production network.
+- Patient and doctor roles use configured local demo accounts. Full user authentication and wallet-based role management are not implemented.
+- Use synthetic data only. Do not enter real medical or personal information.
+- The report is FHIR-inspired for demonstration; it is not validated as a complete clinical FHIR implementation.
+- Local test account keys and the encryption key are for this demo only. Never reuse them with real funds or real patient data.
+- Local SQLite records are encrypted, but this prototype has not undergone a security audit and is not suitable for clinical use.
+
+## Project evidence
+
+Screenshots of the home page, saved records, permission status, access results, audit history, and benchmark output are stored in `project-evidence/`.

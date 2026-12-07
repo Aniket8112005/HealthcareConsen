@@ -1,0 +1,461 @@
+import { useEffect, useState } from "react";
+import "./App.css";
+
+const API = "http://127.0.0.1:8000";
+
+async function apiCall(path, options = {}) {
+  const response = await fetch(`${API}${path}`, {
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...(options.headers || {}),
+    },
+  });
+
+  const data = await response.json().catch(() => ({}));
+  return { response, data };
+}
+
+export default function App() {
+  const [activePage, setActivePage] = useState("home");
+  const [health, setHealth] = useState(null);
+  const [records, setRecords] = useState([]);
+  const [recordId, setRecordId] = useState("");
+  const [patientId, setPatientId] = useState("P001");
+  const [reportText, setReportText] = useState("Synthetic demo result.");
+  const [purpose, setPurpose] = useState("Treatment");
+  const [expiry, setExpiry] = useState(24);
+  const [audit, setAudit] = useState([]);
+  const [consentStatus, setConsentStatus] = useState(null);
+  const [notice, setNotice] = useState("");
+  const [noticeType, setNoticeType] = useState("info");
+  const [result, setResult] = useState(null);
+  const [busy, setBusy] = useState("");
+
+  async function loadHealth() {
+    try {
+      const { data } = await apiCall("/api/health");
+      setHealth(data);
+    } catch {
+      setHealth(null);
+    }
+  }
+
+  async function loadAudit() {
+    try {
+      const { response, data } = await apiCall("/api/audit");
+      if (response.ok) setAudit(data);
+    } catch {
+      // Keep the page usable if the API is temporarily unavailable.
+    }
+  }
+
+  async function loadRecords() {
+    try {
+      const { response, data } = await apiCall("/api/records");
+      if (response.ok && Array.isArray(data)) setRecords(data);
+    } catch {
+      // The demo can still be used by pasting a record ID if the API is offline.
+    }
+  }
+
+  useEffect(() => {
+    loadHealth();
+    loadAudit();
+    loadRecords();
+  }, []);
+
+  function showNotice(text, type = "info") {
+    setNotice(text);
+    setNoticeType(type);
+  }
+
+  async function createRecord(event) {
+    event.preventDefault();
+    setBusy("record");
+    showNotice("Encrypting the synthetic record and registering its fingerprint…");
+
+    try {
+      const { response, data } = await apiCall("/api/records", {
+        method: "POST",
+        body: JSON.stringify({
+          patient_id: patientId,
+          resource: {
+            resourceType: "DiagnosticReport",
+            id: `R-${Date.now()}`,
+            status: "final",
+            code: { text: "Synthetic blood test report" },
+            subject: { reference: `Patient/${patientId}` },
+            conclusion: reportText,
+          },
+        }),
+      });
+
+      if (!response.ok) throw new Error(data.detail || "Could not create record");
+
+      setRecordId(data.record_id);
+      setConsentStatus(null);
+      setResult(data);
+      showNotice("Record encrypted and registered on the local blockchain.", "success");
+      await loadAudit();
+      await loadRecords();
+    } catch (error) {
+      showNotice(error.message, "error");
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function grantConsent(event) {
+    event.preventDefault();
+    setBusy("grant");
+    showNotice("Submitting the consent transaction…");
+
+    try {
+      const { response, data } = await apiCall("/api/consents", {
+        method: "POST",
+        body: JSON.stringify({
+          record_id: recordId,
+          purpose,
+          expires_in_hours: Number(expiry),
+        }),
+      });
+
+      if (!response.ok) throw new Error(data.detail || "Could not grant consent");
+
+      setResult(data);
+      setConsentStatus({ status: "active", is_active: true, expires_at: data.expires_at });
+      showNotice("Consent granted and recorded on the local blockchain.", "success");
+      await loadAudit();
+    } catch (error) {
+      showNotice(error.message, "error");
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function requestAccess() {
+    setBusy("access");
+    showNotice("Checking consent and record integrity…");
+
+    try {
+      const { response, data } = await apiCall("/api/access", {
+        method: "POST",
+        body: JSON.stringify({ record_id: recordId, purpose }),
+      });
+
+      setResult(data);
+
+      if (response.status === 403) {
+        showNotice("Access denied: there is no active consent.", "denied");
+      } else if (!response.ok) {
+        throw new Error(data.detail || "Access request failed");
+      } else {
+        showNotice("Access allowed. Integrity check passed.", "success");
+      }
+
+      await loadAudit();
+    } catch (error) {
+      showNotice(error.message, "error");
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function revokeConsent() {
+    setBusy("revoke");
+    showNotice("Submitting the revocation transaction…");
+
+    try {
+      const { response, data } = await apiCall("/api/consents/revoke", {
+        method: "POST",
+        body: JSON.stringify({ record_id: recordId, purpose }),
+      });
+
+      if (!response.ok) throw new Error(data.detail || "Could not revoke consent");
+
+      setResult(data);
+      setConsentStatus({ status: "revoked", is_active: false, expires_at: null });
+      showNotice("Consent revoked. Future access requests should be denied.", "success");
+      await loadAudit();
+    } catch (error) {
+      showNotice(error.message, "error");
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function loadConsentStatus() {
+    if (!recordId) {
+      showNotice("Create or enter a record ID first.", "error");
+      return;
+    }
+
+    setBusy("status");
+    try {
+      const query = new URLSearchParams({ record_id: recordId, purpose });
+      const { response, data } = await apiCall(`/api/consents/status?${query}`);
+      if (!response.ok) throw new Error(data.detail || "Could not check permission status");
+      setConsentStatus(data);
+      const messages = {
+        active: "Permission is active for this record and purpose.",
+        expired: "Permission has expired. The provider cannot access this record.",
+        revoked: "Permission was revoked. The provider cannot access this record.",
+        not_granted: "No permission has been granted for this record and purpose.",
+      };
+      showNotice(messages[data.status] || "Permission status updated.", data.is_active ? "success" : "info");
+    } catch (error) {
+      setConsentStatus(null);
+      showNotice(error.message, "error");
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function copyRecordId() {
+    if (!recordId) return;
+    await navigator.clipboard.writeText(recordId);
+    showNotice("Record ID copied.", "success");
+  }
+
+  const chainOnline = health?.blockchain_connected;
+  const navigation = [
+    ["home", "Home"],
+    ["create", "Create record"],
+    ["permission", "Give permission"],
+    ["access", "Access record"],
+  ];
+
+  const pageTitles = {
+    create: ["Create a sample record", "Add fictional health information to begin the demo."],
+    permission: ["Give or remove permission", "Choose which record a doctor may access, for what reason, and for how long."],
+    access: ["Check record access", "See whether the doctor has permission to view the selected record."],
+  };
+  const activityStats = {
+    total: audit.length,
+    allowed: audit.filter((entry) => entry.action === "access_allowed").length,
+    blocked: audit.filter((entry) => entry.action === "access_denied").length,
+  };
+
+  return (
+    <main className="page">
+      <header className="topbar">
+        <button className="brand" onClick={() => setActivePage("home")} aria-label="CareLedger home">
+          <span className="brand-mark" aria-hidden="true">+</span>
+          <span>CareLedger</span>
+        </button>
+        <div className={`connection ${chainOnline ? "online" : "offline"}`}>
+          <span className="status-dot" />
+          {chainOnline ? "Demo blockchain connected" : "Blockchain unavailable"}
+        </div>
+      </header>
+
+      <nav className="main-nav" aria-label="Main menu">
+        {navigation.map(([id, label]) => (
+          <button key={id} className={activePage === id ? "nav-link active" : "nav-link"}
+            onClick={() => setActivePage(id)} aria-current={activePage === id ? "page" : undefined}>
+            {label}
+          </button>
+        ))}
+      </nav>
+
+      {notice && (
+        <div className={`notice ${noticeType}`} role="status">
+          {notice}
+        </div>
+      )}
+
+      {activePage === "home" ? (
+        <>
+          <section className="home-hero">
+            <div className="home-copy">
+              <p className="eyebrow">HEALTHCARE CONSENT · PROJECT DEMO</p>
+              <h1>Health records,<br /><span>shared with permission.</span></h1>
+              <p className="hero-copy">CareLedger demonstrates how a patient can give a doctor time-limited access to a record, how that access is checked, and how decisions are recorded for review.</p>
+              <button className="primary home-cta" onClick={() => setActivePage("create")}>Start with a sample record <span aria-hidden="true">→</span></button>
+            </div>
+            <aside className="home-summary">
+              <div className="summary-icon">✳</div>
+              <p className="eyebrow">HOW IT WORKS</p>
+              <h2>The patient decides who can access the record.</h2>
+              <p>Permission is limited by purpose and expiry. The demo checks it before releasing the encrypted sample to the provider.</p>
+              <div className="summary-rule"><span>01</span><div><strong>Patient permission</strong><small>Grant or revoke access at any time.</small></div></div>
+              <div className="summary-rule"><span>02</span><div><strong>Provider check</strong><small>Access requires active permission.</small></div></div>
+              <div className="summary-status"><span className="status-dot" />{chainOnline ? "Local demo system is ready" : "Start the local services to begin"}</div>
+            </aside>
+          </section>
+
+          <div className="demo-note home-warning"><strong>Sample data only</strong><span>This student prototype is not for real medical information.</span></div>
+
+          <section className="home-metrics" aria-label="Activity summary">
+            <article><span>Activity events</span><strong>{activityStats.total}</strong><small>Recorded for this local demo</small></article>
+            <article><span>Access allowed</span><strong>{activityStats.allowed}</strong><small>Requests with active permission</small></article>
+            <article><span>Access blocked</span><strong>{activityStats.blocked}</strong><small>Requests without permission</small></article>
+            <article><span>Network</span><strong className="network-value">{chainOnline ? "Connected" : "Offline"}</strong><small>{health?.chain_id ? `Local chain · ${health.chain_id}` : "Local development network"}</small></article>
+          </section>
+
+          <section className="home-workflow-section">
+            <div className="home-section-heading"><div><p className="eyebrow">THREE SIMPLE STEPS</p><h2>Try the workflow</h2></div><p>Use the menu or choose a step below. Your record ID carries through the pages.</p></div>
+            <div className="home-steps" aria-label="Project workflow">
+            <button className="home-step" onClick={() => setActivePage("create")}><span>01</span><div><strong>Create record</strong><small>Save a fictional health report.</small></div><b>→</b></button>
+            <button className="home-step" onClick={() => setActivePage("permission")}><span>02</span><div><strong>Give permission</strong><small>Choose the purpose and time limit.</small></div><b>→</b></button>
+            <button className="home-step" onClick={() => setActivePage("access")}><span>03</span><div><strong>Check access</strong><small>See whether the doctor is allowed.</small></div><b>→</b></button>
+            </div>
+          </section>
+
+          <section className="saved-records-section">
+            <div className="home-section-heading"><div><p className="eyebrow">CURRENT LOCAL CHAIN</p><h2>Saved sample records</h2></div><button className="secondary refresh" onClick={loadRecords}>Refresh list</button></div>
+            {records.length === 0 ? <div className="empty">No records are registered on the current chain yet. Create a sample record to see it here.</div> :
+              <div className="saved-record-list">{records.map((record) => (
+                <article className="saved-record" key={record.record_id}>
+                  <div className="saved-record-mark">R</div>
+                  <div className="saved-record-main"><strong>Patient {record.patient_id} · {record.resource_type}</strong><code>{record.record_id}</code><small>Created {new Date(record.created_at).toLocaleString()}</small></div>
+                  <div className="saved-record-actions"><button className="secondary" onClick={() => { setRecordId(record.record_id); setConsentStatus(null); setActivePage("permission"); }}>Give permission</button><button className="text-link" onClick={() => { setRecordId(record.record_id); setActivePage("access"); }}>Check access →</button></div>
+                </article>
+              ))}</div>}
+          </section>
+
+          <section className="data-explainer">
+            <div className="home-section-heading"><div><p className="eyebrow">WHERE INFORMATION GOES</p><h2>Blockchain and record storage</h2></div><p>The blockchain is used for verification and consent history, not for storing the readable report.</p></div>
+            <div className="data-cards">
+              <article><span className="data-icon">⌂</span><div><h3>Encrypted record · off-chain</h3><p>The sample health report is encrypted and stored by the local API. It is decrypted only after the access check passes.</p></div><span className="data-tag">PRIVATE STORAGE</span></article>
+              <article><span className="data-icon chain-icon">⛓</span><div><h3>Permission and fingerprint · on-chain</h3><p>The local blockchain records consent decisions and a fingerprint used to check that the report has not changed.</p></div><span className="data-tag">VERIFIABLE LOG</span></article>
+            </div>
+          </section>
+          <AuditSection audit={audit} loadAudit={loadAudit} />
+        </>
+      ) : (
+        <section className="task-page">
+          <div className="task-heading"><p className="eyebrow">CARELEDGER · DEMO WORKFLOW</p><h1>{pageTitles[activePage][0]}</h1><p>{pageTitles[activePage][1]}</p></div>
+          {activePage === "create" && <article className="card task-card">
+            <div className="step">PATIENT · SAMPLE DATA</div><h2>Record details</h2>
+            <p className="card-copy">Enter fictional details. The demo encrypts this record and saves a fingerprint for later verification.</p>
+            <form onSubmit={createRecord}>
+              <label>Sample patient ID<input value={patientId} onChange={(event) => setPatientId(event.target.value)} required /></label>
+              <label>Sample report result<textarea value={reportText} onChange={(event) => setReportText(event.target.value)} rows="4" required /></label>
+              <button className="primary" disabled={busy !== ""}>{busy === "record" ? "Saving sample…" : "Save sample record"}</button>
+            </form>
+            {recordId && <div className="record-id"><span>Saved record ID · use this on the permission page</span><code>{recordId}</code><button className="copy-button" onClick={copyRecordId} type="button">Copy ID</button></div>}
+          </article>}
+          {activePage === "permission" && <article className="card task-card">
+            <div className="step">PATIENT · ACCESS PERMISSION</div><h2>Choose access rules</h2>
+            <p className="card-copy">Allow the demo doctor to access one record for a specific reason and time period. You can remove permission later.</p>
+            <form onSubmit={grantConsent}>
+              <label>Record ID<input value={recordId} onChange={(event) => { setRecordId(event.target.value); setConsentStatus(null); }} placeholder="Create a record first, or paste its ID" required /></label>
+              <div className="form-row"><label>Reason for access<select value={purpose} onChange={(event) => { setPurpose(event.target.value); setConsentStatus(null); }}><option value="Treatment">Treatment</option><option value="Research">Research</option></select></label><label>Permission lasts (hours)<input type="number" min="1" max="720" value={expiry} onChange={(event) => setExpiry(event.target.value)} required /></label></div>
+              <button className="primary" disabled={busy !== "" || !recordId}>{busy === "grant" ? "Saving permission…" : "Allow doctor access"}</button>
+            </form>
+            <button className="secondary danger" onClick={revokeConsent} disabled={busy !== "" || !recordId}>{busy === "revoke" ? "Removing permission…" : "Remove permission"}</button>
+            <div className="consent-status-card">
+              <div className="consent-status-heading"><div><span className="step">LIVE PERMISSION</span><h3>Current status</h3></div><button className="secondary status-refresh" onClick={loadConsentStatus} disabled={busy !== "" || !recordId}>{busy === "status" ? "Checking…" : "Check status"}</button></div>
+              {consentStatus ? <div className={`consent-state ${consentStatus.status}`}><span className="consent-state-dot"/><div><strong>{({ active: "Active", expired: "Expired", revoked: "Revoked", not_granted: "Not granted" })[consentStatus.status] || "Unknown"}</strong><small>{consentStatus.status === "active" && consentStatus.expires_at ? `Expires ${new Date(consentStatus.expires_at * 1000).toLocaleString()}` : consentStatus.status === "expired" && consentStatus.expires_at ? `Expired ${new Date(consentStatus.expires_at * 1000).toLocaleString()}` : consentStatus.status === "revoked" ? "The patient removed this permission." : "No matching permission was found."}</small></div></div> : <p className="status-placeholder">Select a record and click “Check status” to read the latest on-chain decision.</p>}
+            </div>
+          </article>}
+          {activePage === "access" && <article className="card task-card">
+            <div className="step">DOCTOR · ACCESS CHECK</div><h2>Check permission before viewing</h2>
+            <p className="card-copy">The demo checks whether permission is active for this record and reason. If allowed, it verifies and displays the sample report.</p>
+            <label>Record ID<input value={recordId} onChange={(event) => setRecordId(event.target.value)} placeholder="Create a record first, or paste its ID" required /></label>
+            <label>Reason for access<select value={purpose} onChange={(event) => setPurpose(event.target.value)}><option value="Treatment">Treatment</option><option value="Research">Research</option></select></label>
+            <div className="doctor-box"><span>Demo provider identity</span><code>{health?.contract_address ? "Local test account" : "Waiting for service…"}</code></div>
+            <button className="primary" onClick={requestAccess} disabled={busy !== "" || !recordId}>{busy === "access" ? "Checking permission…" : "Check record access"}</button>
+            {result?.record && (
+              <section className="clinical-result">
+                <div className="clinical-result-header">
+                  <span className="access-badge">Access allowed</span>
+                  <h3>Health report</h3>
+                  <p>Permission is active and the record integrity check passed.</p>
+                </div>
+
+                <div className="clinical-grid">
+                  <div>
+                    <span>Patient</span>
+                    <strong>
+                      {result.record.subject?.reference?.split("/").pop() || "Sample patient"}
+                    </strong>
+                  </div>
+                  <div>
+                    <span>Report</span>
+                    <strong>{result.record.code?.text || "Health report"}</strong>
+                  </div>
+                  <div>
+                    <span>Record type</span>
+                    <strong>
+                      {result.record.resourceType?.replace(/([A-Z])/g, " $1").trim() || "Report"}
+                    </strong>
+                  </div>
+                  <div>
+                    <span>Status</span>
+                    <strong>
+                      {result.record.status
+                        ? result.record.status.charAt(0).toUpperCase() +
+                          result.record.status.slice(1)
+                        : "Not specified"}
+                    </strong>
+                  </div>
+                </div>
+
+                <div className="clinical-conclusion">
+                  <span>Conclusion</span>
+                  <p>{result.record.conclusion || "No conclusion provided."}</p>
+                </div>
+
+                <details className="technical-details">
+                  <summary>Technical audit details</summary>
+                  <p>Access transaction hash</p>
+                  <code>{result.transaction_hash || "No transaction hash returned"}</code>
+                </details>
+              </section>
+            )}
+
+            {result?.detail && (
+              <div className="denied-result">
+                <strong>Access denied</strong>
+                <p>{result.detail}</p>
+              </div>
+            )}
+          </article>}
+        </section>
+      )}
+
+      {activePage !== "home" && <div className="task-bottom"><button className="secondary" onClick={() => setActivePage("home")}>← Back to home</button><button className="text-link" onClick={() => setActivePage({ create: "permission", permission: "access", access: "home" }[activePage])}>{activePage === "access" ? "Finish and return home" : "Continue to next step →"}</button></div>}
+
+      <footer>CareLedger · Student prototype · Local test blockchain · Sample data only</footer>
+    </main>
+  );
+}
+
+function AuditSection({ audit, loadAudit }) {
+  return <section className="audit-section">
+        <div className="section-heading">
+          <div>
+            <p className="eyebrow">TRANSPARENCY</p>
+            <h2>Recent activity</h2>
+          </div>
+          <button className="secondary refresh" onClick={loadAudit}>Refresh</button>
+        </div>
+
+        {audit.length === 0 ? (
+          <div className="empty">No activity yet. Save a sample record to see the history here.</div>
+        ) : (
+          <div className="audit-list">
+            {audit.map((entry) => (
+              <article className="audit-item" key={entry.id}>
+                <span className={`audit-icon ${entry.allowed ? "pass" : "blocked"}`}>
+                  {entry.allowed ? "✓" : "!"}
+                </span>
+                <div className="audit-main">
+                  <strong>{entry.action.replaceAll("_", " ")}</strong>
+                  <span>{entry.reason}</span>
+                </div>
+                <time>{new Date(entry.created_at).toLocaleString()}</time>
+                <code title={entry.transaction_hash || "No blockchain transaction"}>
+                  {entry.transaction_hash
+                    ? `${entry.transaction_hash.slice(0, 10)}…`
+                    : "Local log"}
+                </code>
+              </article>
+            ))}
+          </div>
+        )}
+      </section>;
+}

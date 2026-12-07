@@ -1,0 +1,51 @@
+# Node modules
+/node_modules
+
+# Compilation output
+/dist
+
+# pnpm deploy output
+/bundle
+
+# Hardhat Build Artifacts
+/artifacts
+
+# Hardhat compilation (v2) support directory
+/cache
+
+# Typechain output
+/types
+
+# Environment files
+.env
+.env.*
+!.env.example
+
+# Hardhat coverage reports
+/coverage
+
+# Gas snapshot files
+/.gas-snapshot
+
+# Snapshot cheatcodes output
+/snapshots
+
+**/.env
+!**/.env.example
+**/.venv/
+**/node_modules/
+**/__pycache__/
+backend/data/*.db
+/artifacts/
+/cache/
+
+/.agents/
+/.claude/
+/AGENTS.md
+/CLAUDE.md
+/ignition/deployments/
+/contracts/Counter.sol
+/contracts/Counter.t.sol
+/ignition/modules/Counter.ts
+/test/Counter.ts
+/scripts/send-op-tx.ts
