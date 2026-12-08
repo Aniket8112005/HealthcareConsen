@@ -4,10 +4,13 @@ import "./App.css";
 const API = "http://127.0.0.1:8000";
 
 async function apiCall(path, options = {}) {
+  const token = sessionStorage.getItem("careledger-token");
+
   const response = await fetch(`${API}${path}`, {
     ...options,
     headers: {
       "Content-Type": "application/json",
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
       ...(options.headers || {}),
     },
   });
@@ -31,6 +34,14 @@ export default function App() {
   const [noticeType, setNoticeType] = useState("info");
   const [result, setResult] = useState(null);
   const [busy, setBusy] = useState("");
+  const [session, setSession] = useState(() => {
+  const token = sessionStorage.getItem("careledger-token");
+  const username = sessionStorage.getItem("careledger-username");
+  const role = sessionStorage.getItem("careledger-role");
+  return token && username && role ? { username, role } : null;
+});
+const [loginUsername, setLoginUsername] = useState("patient");
+const [loginPassword, setLoginPassword] = useState("");
 
   async function loadHealth() {
     try {
@@ -59,16 +70,83 @@ export default function App() {
     }
   }
 
-  useEffect(() => {
-    loadHealth();
-    loadAudit();
+ useEffect(() => {
+  loadHealth();
+}, []);
+
+useEffect(() => {
+  if (!session) return;
+
+  loadAudit();
+
+  if (session.role === "patient") {
     loadRecords();
-  }, []);
+  }
+}, [session]);
 
   function showNotice(text, type = "info") {
     setNotice(text);
     setNoticeType(type);
   }
+
+  async function login(event) {
+  event.preventDefault();
+  setBusy("login");
+
+  try {
+    const { response, data } = await apiCall("/api/auth/login", {
+      method: "POST",
+      body: JSON.stringify({
+        username: loginUsername,
+        password: loginPassword,
+      }),
+    });
+
+    if (!response.ok) {
+      const detail = data.detail;
+
+      const message = Array.isArray(detail)
+        ? detail
+            .map((item) => {
+              const field = Array.isArray(item.loc) ? item.loc.join(".") : "request";
+              return `${field}: ${item.msg || "Invalid value"}`;
+            })
+            .join("; ")
+        : typeof detail === "string"
+          ? detail
+          : JSON.stringify(detail);
+
+      throw new Error(message || "Sign-in failed");
+    }
+
+    sessionStorage.setItem("careledger-token", data.access_token);
+    sessionStorage.setItem("careledger-username", data.username);
+    sessionStorage.setItem("careledger-role", data.role);
+
+    setSession({ username: data.username, role: data.role });
+    setLoginPassword("");
+    showNotice(`Signed in as the ${data.role} demo user.`, "success");
+  } catch (error) {
+    showNotice(error.message, "error");
+  } finally {
+    setBusy("");
+  }
+}
+
+function logout() {
+  sessionStorage.removeItem("careledger-token");
+  sessionStorage.removeItem("careledger-username");
+  sessionStorage.removeItem("careledger-role");
+
+  setSession(null);
+  setRecordId("");
+  setRecords([]);
+  setAudit([]);
+  setConsentStatus(null);
+  setResult(null);
+  setActivePage("home");
+  showNotice("");
+}
 
   async function createRecord(event) {
     event.preventDefault();
@@ -237,6 +315,67 @@ export default function App() {
     blocked: audit.filter((entry) => entry.action === "access_denied").length,
   };
 
+  if (!session) {
+  return (
+    <main className="page">
+      <header className="topbar">
+        <div className="brand">
+          <span className="brand-mark" aria-hidden="true">+</span>
+          <span>CareLedger</span>
+        </div>
+      </header>
+
+      <section className="task-page">
+        <div className="task-heading">
+          <p className="eyebrow">LOCAL RESEARCH PROTOTYPE</p>
+          <h1>Sign in to CareLedger</h1>
+          <p>Use one of the local demo accounts to continue.</p>
+        </div>
+
+        <article className="card task-card">
+          <form onSubmit={login}>
+            <label>
+              Demo account
+              <select
+                value={loginUsername}
+                onChange={(event) => setLoginUsername(event.target.value)}
+                required
+              >
+                <option value="patient">Patient</option>
+                <option value="doctor">Doctor</option>
+              </select>
+            </label>
+
+            <label>
+              Demo password
+              <input
+                type="password"
+                value={loginPassword}
+                onChange={(event) => setLoginPassword(event.target.value)}
+                autoComplete="current-password"
+                required
+              />
+            </label>
+
+            <button className="primary" type="submit" disabled={busy === "login"}>
+              {busy === "login" ? "Signing in…" : "Sign in"}
+            </button>
+          </form>
+
+          {notice && (
+            <div className={`notice ${noticeType}`} role="status">
+              {notice}
+            </div>
+          )}
+
+        </article>
+      </section>
+
+      <footer>CareLedger · Student prototype · Synthetic data only</footer>
+    </main>
+  );
+}
+
   return (
     <main className="page">
       <header className="topbar">
@@ -248,6 +387,12 @@ export default function App() {
           <span className="status-dot" />
           {chainOnline ? "Demo blockchain connected" : "Blockchain unavailable"}
         </div>
+        <div style={{ display: "flex", alignItems: "center", gap: "12px" }}>
+        <span>{session.username} · {session.role}</span>
+        <button className="secondary" type="button" onClick={logout}>
+          Sign out
+        </button>
+      </div>
       </header>
 
       <nav className="main-nav" aria-label="Main menu">

@@ -1,10 +1,16 @@
+import jwt
+from datetime import timedelta
+from fastapi import Depends, FastAPI, HTTPException
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from pwdlib import PasswordHash
+
 import base64
 import hashlib
 import json
 import os
 import secrets
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -37,8 +43,29 @@ def required_env(name: str) -> str:
         raise RuntimeError(f"Missing {name} in backend/.env")
     return value
 
+JWT_SECRET_KEY = required_env("JWT_SECRET_KEY")
+PASSWORD_HASHER = PasswordHash.recommended()
+JWT_ALGORITHM = "HS256"
+TOKEN_TTL_MINUTES = 30
+
+DEMO_USERS = {
+    os.getenv("DEMO_PATIENT_USERNAME", "patient").strip().lower(): {
+        "role": "patient",
+        "patient_id": os.getenv("DEMO_PATIENT_ID", "P001"),
+        "password_hash": PASSWORD_HASHER.hash(
+            required_env("DEMO_PATIENT_PASSWORD")
+        ),
+    },
+    os.getenv("DEMO_DOCTOR_USERNAME", "doctor").strip().lower(): {
+        "role": "doctor",
+        "password_hash": PASSWORD_HASHER.hash(
+            required_env("DEMO_DOCTOR_PASSWORD")
+        ),
+    },
+}
 
 RPC_URL = os.getenv("RPC_URL", "http://127.0.0.1:8545")
+EXPECTED_CHAIN_ID = int(os.getenv("EXPECTED_CHAIN_ID", "31337"))
 CONTRACT_ADDRESS = Web3.to_checksum_address(required_env("CONTRACT_ADDRESS"))
 PATIENT_ACCOUNT = Web3().eth.account.from_key(required_env("PATIENT_PRIVATE_KEY"))
 DOCTOR_ACCOUNT = Web3().eth.account.from_key(required_env("DOCTOR_PRIVATE_KEY"))
@@ -68,6 +95,90 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+security = HTTPBearer(auto_error=False)
+
+
+class LoginInput(BaseModel):
+    username: str = Field(min_length=1, max_length=80)
+    password: str = Field(min_length=1, max_length=200)
+
+
+@app.post("/api/auth/login")
+def login(request: LoginInput):
+    username = request.username.strip().lower()
+    user = DEMO_USERS.get(username)
+
+    if user is None or not PASSWORD_HASHER.verify(
+        request.password,
+        user["password_hash"],
+    ):
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid username or password",
+        )
+
+    token = jwt.encode(
+        {
+            "sub": username,
+            "role": user["role"],
+            "exp": datetime.now(timezone.utc)
+            + timedelta(minutes=TOKEN_TTL_MINUTES),
+        },
+        JWT_SECRET_KEY,
+        algorithm=JWT_ALGORITHM,
+    )
+
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "username": username,
+        "role": user["role"],
+        "expires_in_minutes": TOKEN_TTL_MINUTES,
+    }
+
+def get_current_user(
+    credentials: HTTPAuthorizationCredentials | None = Depends(security),
+) -> dict[str, str]:
+    if credentials is None:
+        raise HTTPException(
+            status_code=401,
+            detail="Please log in first.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    try:
+        payload = jwt.decode(
+            credentials.credentials,
+            JWT_SECRET_KEY,
+            algorithms=[JWT_ALGORITHM],
+        )
+    except jwt.PyJWTError:
+        raise HTTPException(
+            status_code=401,
+            detail="Your login has expired or is invalid. Please log in again.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    username = payload.get("sub")
+    role = payload.get("role")
+    user = DEMO_USERS.get(username) if isinstance(username, str) else None
+
+    if user is None or user["role"] != role:
+        raise HTTPException(status_code=401, detail="Invalid login.")
+
+    return {"username": username, "role": role}
+
+
+def require_role(role: str):
+    def check_role(user: dict[str, str] = Depends(get_current_user)):
+        if user["role"] != role:
+            raise HTTPException(
+                status_code=403,
+                detail=f"This action requires the {role} demo role.",
+            )
+        return user
+
+    return check_role
 
 def db_write(sql: str, values: tuple = ()) -> None:
     DATA_DIR.mkdir(exist_ok=True)
@@ -97,6 +208,7 @@ def initialize_database() -> None:
             CREATE TABLE IF NOT EXISTS records (
                 record_id TEXT PRIMARY KEY,
                 patient_id TEXT NOT NULL,
+                owner_username TEXT NOT NULL DEFAULT 'patient',
                 resource_type TEXT NOT NULL,
                 nonce BLOB NOT NULL,
                 ciphertext BLOB NOT NULL,
@@ -105,6 +217,17 @@ def initialize_database() -> None:
             )
             """
         )
+
+        columns = {
+            row[1]
+            for row in connection.execute("PRAGMA table_info(records)").fetchall()
+        }
+        if "owner_username" not in columns:
+            connection.execute(
+                "ALTER TABLE records "
+                "ADD COLUMN owner_username TEXT NOT NULL DEFAULT 'patient'"
+            )
+
         connection.execute(
             """
             CREATE TABLE IF NOT EXISTS audit (
@@ -118,6 +241,7 @@ def initialize_database() -> None:
             )
             """
         )
+        
         connection.commit()
     finally:
         connection.close()
@@ -131,6 +255,25 @@ def require_chain() -> None:
         raise HTTPException(
             status_code=503,
             detail="Cannot reach Hardhat. Keep the Hardhat node window running.",
+        )
+
+    actual_chain_id = int(web3.eth.chain_id)
+    if actual_chain_id != EXPECTED_CHAIN_ID:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                f"Wrong network: expected chain ID {EXPECTED_CHAIN_ID}, "
+                f"connected to {actual_chain_id}."
+            ),
+        )
+
+    if not web3.eth.get_code(CONTRACT_ADDRESS):
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "No contract is deployed at CONTRACT_ADDRESS on this network. "
+                "Deploy PatientConsent and update backend/.env."
+            ),
         )
 
 
@@ -148,6 +291,18 @@ def parse_record_id(record_id: str) -> bytes:
         raise HTTPException(status_code=400, detail="Record ID must be 32 bytes")
 
     return result
+
+
+def require_patient_owns_record(record_id: str, username: str) -> str:
+    normalized_id = Web3.to_hex(parse_record_id(record_id))
+    row = db_one(
+        "SELECT owner_username FROM records WHERE record_id = ?",
+        (normalized_id,),
+    )
+    if row is None or row["owner_username"] != username:
+        # Return the same response for missing and non-owned IDs.
+        raise HTTPException(status_code=404, detail="Record not found")
+    return normalized_id
 
 
 def send_transaction(function, account) -> str:
@@ -229,7 +384,7 @@ def health():
 
 
 @app.post("/api/records")
-def create_record(request: RecordInput):
+def create_record(request: RecordInput, user: dict = Depends(require_role("patient"))):
     require_chain()
 
     allowed_resources = {
@@ -247,10 +402,14 @@ def create_record(request: RecordInput):
             detail=f"resourceType must be one of: {', '.join(sorted(allowed_resources))}",
         )
 
+    patient_id = user["patient_id"]
+    resource = dict(request.resource)
+    resource["subject"] = {"reference": f"Patient/{patient_id}"}
+
     record_bytes = secrets.token_bytes(32)
     record_id = Web3.to_hex(record_bytes)
     plaintext = json.dumps(
-        request.resource,
+        resource,
         separators=(",", ":"),
         sort_keys=True,
     ).encode("utf-8")
@@ -268,12 +427,13 @@ def create_record(request: RecordInput):
     db_write(
         """
         INSERT INTO records
-            (record_id, patient_id, resource_type, nonce, ciphertext, salt, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+            (record_id, patient_id, owner_username, resource_type, nonce, ciphertext, salt, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             record_id,
-            request.patient_id,
+            patient_id,
+            user["username"],
             resource_type,
             nonce,
             ciphertext,
@@ -293,7 +453,7 @@ def create_record(request: RecordInput):
 
 
 @app.get("/api/records")
-def list_records():
+def list_records(user: dict = Depends(require_role("patient"))):
     """List local records that are still registered on the current chain."""
     require_chain()
 
@@ -302,7 +462,8 @@ def list_records():
     try:
         rows = connection.execute(
             "SELECT record_id, patient_id, resource_type, created_at "
-            "FROM records ORDER BY created_at DESC"
+            "FROM records WHERE owner_username = ? ORDER BY created_at DESC",
+            (user["username"],),
         ).fetchall()
     finally:
         connection.close()
@@ -331,9 +492,10 @@ def list_records():
 
 
 @app.post("/api/consents")
-def grant_consent(request: GrantInput):
+def grant_consent(request: GrantInput, user: dict = Depends(require_role("patient"))):
     require_chain()
-    record_bytes = parse_record_id(request.record_id)
+    record_id = require_patient_owns_record(request.record_id, user["username"])
+    record_bytes = parse_record_id(record_id)
     purpose = request.purpose.strip()
 
     latest_block = web3.eth.get_block("latest")
@@ -350,7 +512,7 @@ def grant_consent(request: GrantInput):
         PATIENT_ACCOUNT,
     )
 
-    add_audit(request.record_id, "consent_granted", True, purpose, tx_hash)
+    add_audit(record_id, "consent_granted", True, purpose, tx_hash)
 
     return {
         "status": "granted",
@@ -361,9 +523,10 @@ def grant_consent(request: GrantInput):
 
 
 @app.post("/api/consents/revoke")
-def revoke_consent(request: AccessInput):
+def revoke_consent(request: AccessInput, user: dict = Depends(require_role("patient"))):
     require_chain()
-    record_bytes = parse_record_id(request.record_id)
+    record_id = require_patient_owns_record(request.record_id, user["username"])
+    record_bytes = parse_record_id(record_id)
     purpose_hash = Web3.keccak(text=request.purpose.strip())
 
     tx_hash = send_transaction(
@@ -375,25 +538,28 @@ def revoke_consent(request: AccessInput):
         PATIENT_ACCOUNT,
     )
 
-    add_audit(request.record_id, "consent_revoked", True, request.purpose, tx_hash)
+    add_audit(record_id, "consent_revoked", True, request.purpose, tx_hash)
 
     return {"status": "revoked", "transaction_hash": tx_hash}
 
 
 @app.get("/api/consents/status")
-def get_consent_status(record_id: str, purpose: str):
+def get_consent_status(record_id: str, purpose: str, user: dict = Depends(get_current_user)):
     """Report the latest consent decision from contract events."""
     require_chain()
     record_bytes = parse_record_id(record_id)
+    record_id = Web3.to_hex(record_bytes)
     purpose_text = purpose.strip()
     if not purpose_text:
         raise HTTPException(status_code=400, detail="Purpose is required")
 
     row = db_one(
-        "SELECT record_id FROM records WHERE record_id = ?",
+        "SELECT owner_username FROM records WHERE record_id = ?",
         (record_id,),
     )
-    if row is None:
+    if row is None or (
+        user["role"] == "patient" and row["owner_username"] != user["username"]
+    ):
         raise HTTPException(status_code=404, detail="Record not found")
 
     purpose_hash = Web3.keccak(text=purpose_text)
@@ -451,7 +617,7 @@ def get_consent_status(record_id: str, purpose: str):
 
 
 @app.post("/api/access")
-def request_access(request: AccessInput):
+def request_access(request: AccessInput, user: dict = Depends(require_role("doctor"))):
     require_chain()
     record_bytes = parse_record_id(request.record_id)
     purpose = request.purpose.strip()
@@ -509,8 +675,34 @@ def request_access(request: AccessInput):
 
 
 @app.get("/api/audit")
-def get_audit():
+def get_audit(user: dict = Depends(get_current_user)):
     require_chain()
+
+    if user["role"] == "patient":
+        connection = sqlite3.connect(DB_PATH)
+        connection.row_factory = sqlite3.Row
+        try:
+            visible_record_ids = {
+                row["record_id"].lower()
+                for row in connection.execute(
+                    "SELECT record_id FROM records WHERE owner_username = ?",
+                    (user["username"],),
+                ).fetchall()
+            }
+        finally:
+            connection.close()
+    else:
+        # The demo doctor can see audit entries only for records with a
+        # consent or access event addressed to that doctor's account.
+        visible_record_ids = set()
+        for event_name in ("ConsentGranted", "AccessAttempted"):
+            event_type = getattr(contract.events, event_name)
+            for log in event_type().get_logs(from_block=0, to_block="latest"):
+                args = log["args"]
+                if args["doctor"].lower() == DOCTOR_ACCOUNT.address.lower():
+                    visible_record_ids.add(
+                        Web3.to_hex(args["recordId"]).lower()
+                    )
 
     connection = sqlite3.connect(DB_PATH)
     connection.row_factory = sqlite3.Row
@@ -523,6 +715,11 @@ def get_audit():
         ]
     finally:
         connection.close()
+
+    local_rows = [
+        row for row in local_rows
+        if row["record_id"].lower() in visible_record_ids
+    ]
 
     local_by_hash = {
         row["transaction_hash"]: row
@@ -544,6 +741,10 @@ def get_audit():
 
         for log in event_type().get_logs(from_block=0, to_block="latest"):
             args = log["args"]
+            record_id = Web3.to_hex(args["recordId"])
+            if record_id.lower() not in visible_record_ids:
+                continue
+
             tx_hash = Web3.to_hex(log["transactionHash"])
             local_entry = local_by_hash.pop(tx_hash, None)
 
@@ -563,7 +764,7 @@ def get_audit():
             results.append(
                 {
                     "id": f"{tx_hash}-{log['logIndex']}",
-                    "record_id": Web3.to_hex(args["recordId"]),
+                    "record_id": record_id,
                     "action": action,
                     "allowed": allowed,
                     "reason": (
