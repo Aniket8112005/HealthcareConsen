@@ -105,6 +105,16 @@ On the sign-in page, choose the patient wallet (Hardhat Account #0) or doctor wa
 | POST | `/api/access` | Check permission and return the record only when allowed |
 | GET | `/api/audit` | View activity and contract events |
 
+## Automated contract checks
+
+Run the Hardhat test suite from the project root:
+
+```bash
+npx hardhat test
+```
+
+The PatientConsent tests cover record registration, patient-only grant/revoke, doctor and purpose scoping, revoked or expired consent, and access-attempt events. They run on an isolated simulated chain and do not modify the running local Hardhat node.
+
 ## Performance evaluation
 
 The following five-run measurements were collected on a local Hardhat chain. Write-operation times include the local API and transaction confirmation. For five samples, the reported p95 equals the slowest observed sample; it should be treated as the observed maximum rather than a stable percentile.
