@@ -15,6 +15,7 @@ CareLedger is a local academic prototype that demonstrates how a patient can gra
 - Verify the record fingerprint before returning the report.
 - View current-chain records and an access audit history.
 - View access results in a readable summary, with transaction details available separately.
+- Sign in as the configured patient or doctor by signing a short-lived, one-use MetaMask challenge.
 
 ## Architecture
 
@@ -62,7 +63,7 @@ npx hardhat build
 npx hardhat ignition deploy ignition/modules/PatientConsent.ts --network localhost
 ```
 
-Copy the deployed address printed by Ignition into `CONTRACT_ADDRESS` in `backend/.env`. The backend also requires `RPC_URL`, `PATIENT_PRIVATE_KEY`, `DOCTOR_PRIVATE_KEY`, and `RECORD_ENCRYPTION_KEY`. Keep these local in `.env`; never commit or share their values. Use only local Hardhat development accounts.
+Copy the deployed address printed by Ignition into `CONTRACT_ADDRESS` in `backend/.env`. Set `PATIENT_WALLET_ADDRESS` and `DOCTOR_WALLET_ADDRESS` to the public addresses for Hardhat Account #0 and Account #1 shown by `npx hardhat node`. The backend uses these public addresses to verify wallet transactions; it does not need wallet private keys. Keep `RECORD_ENCRYPTION_KEY`, passwords, and `JWT_SECRET_KEY` local in `.env`; never commit or share their values.
 
 If the Hardhat node stops or the computer restarts, deploy again and update `CONTRACT_ADDRESS`. Records from the previous chain session are no longer valid on the new chain. Create fresh sample records after redeployment.
 
@@ -88,6 +89,8 @@ npm run dev
 ```
 
 Open the local address Vite prints, usually [http://localhost:5173/](http://localhost:5173/).
+
+On the sign-in page, choose the patient wallet (Hardhat Account #0) or doctor wallet (Hardhat Account #1) in MetaMask and select **Sign in with MetaMask**. The wallet signs a message only; it does not send a transaction or spend gas. The demo password sign-in remains available as a fallback.
 
 ## Main API routes
 

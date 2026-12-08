@@ -1,7 +1,14 @@
 import { useEffect, useState } from "react";
+import { BrowserProvider, Contract, hexlify, keccak256, toUtf8Bytes } from "ethers";
 import "./App.css";
 
 const API = "http://127.0.0.1:8000";
+const PATIENT_CONSENT_ABI = [
+  "function registerRecord(bytes32 recordId, bytes32 fingerprint)",
+  "function grantConsent(bytes32 recordId, address doctor, bytes32 purpose, uint64 expiresAt)",
+  "function revokeConsent(bytes32 recordId, address doctor, bytes32 purpose)",
+  "function requestAccess(bytes32 recordId, bytes32 purpose) returns (bool allowed)",
+];
 
 async function apiCall(path, options = {}) {
   const token = sessionStorage.getItem("careledger-token");
@@ -22,6 +29,8 @@ async function apiCall(path, options = {}) {
 export default function App() {
   const [activePage, setActivePage] = useState("home");
   const [health, setHealth] = useState(null);
+  const [walletAddress, setWalletAddress] = useState("");
+  const [walletChainId, setWalletChainId] = useState(null);
   const [records, setRecords] = useState([]);
   const [recordId, setRecordId] = useState("");
   const [patientId, setPatientId] = useState("P001");
@@ -75,6 +84,26 @@ const [loginPassword, setLoginPassword] = useState("");
 }, []);
 
 useEffect(() => {
+  const ethereum = window.ethereum;
+  if (!ethereum?.on) return undefined;
+
+  const handleAccountsChanged = (accounts) => {
+    setWalletAddress(accounts?.[0] || "");
+  };
+  const handleChainChanged = (chainIdHex) => {
+    setWalletChainId(Number.parseInt(chainIdHex, 16));
+  };
+
+  ethereum.on("accountsChanged", handleAccountsChanged);
+  ethereum.on("chainChanged", handleChainChanged);
+
+  return () => {
+    ethereum.removeListener?.("accountsChanged", handleAccountsChanged);
+    ethereum.removeListener?.("chainChanged", handleChainChanged);
+  };
+}, []);
+
+useEffect(() => {
   if (!session) return;
 
   loadAudit();
@@ -87,6 +116,93 @@ useEffect(() => {
   function showNotice(text, type = "info") {
     setNotice(text);
     setNoticeType(type);
+  }
+
+  async function connectWallet() {
+    try {
+      if (!window.ethereum) {
+        throw new Error("MetaMask was not found in this browser.");
+      }
+
+      setBusy("wallet");
+      const accounts = await window.ethereum.request({
+        method: "eth_requestAccounts",
+      });
+      const chainIdHex = await window.ethereum.request({
+        method: "eth_chainId",
+      });
+      const chainId = Number.parseInt(chainIdHex, 16);
+
+      if (!accounts.length) {
+        throw new Error("MetaMask did not return an account.");
+      }
+
+      setWalletAddress(accounts[0]);
+      setWalletChainId(chainId);
+
+      showNotice(
+        chainId === 31337
+          ? "MetaMask connected to Hardhat Local. Registration, consent, and access transactions use your wallet; the backend still encrypts and checks records."
+          : `MetaMask connected, but the network chain ID is ${chainId}; expected 31337 for Hardhat Local.`,
+        chainId === 31337 ? "success" : "error"
+      );
+    } catch (error) {
+      showNotice(error.message || "Could not connect to MetaMask.", "error");
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function getPatientSigner() {
+    if (!window.ethereum) {
+      throw new Error("MetaMask was not found in this browser.");
+    }
+
+    const accounts = await window.ethereum.request({ method: "eth_requestAccounts" });
+    const chainIdHex = await window.ethereum.request({ method: "eth_chainId" });
+    const chainId = Number.parseInt(chainIdHex, 16);
+    const expectedPatient = health?.patient_address;
+
+    if (chainId !== 31337) {
+      throw new Error("Switch MetaMask to Hardhat Local (chain ID 31337) first.");
+    }
+    if (!accounts.length) {
+      throw new Error("MetaMask did not return an account.");
+    }
+    if (!expectedPatient || accounts[0].toLowerCase() !== expectedPatient.toLowerCase()) {
+      throw new Error("Select the imported Hardhat Account #0 patient wallet in MetaMask.");
+    }
+
+    setWalletAddress(accounts[0]);
+    setWalletChainId(chainId);
+    const provider = new BrowserProvider(window.ethereum);
+    return provider.getSigner(accounts[0]);
+  }
+
+  async function getDoctorSigner() {
+    if (!window.ethereum) {
+      throw new Error("MetaMask was not found in this browser.");
+    }
+
+    const accounts = await window.ethereum.request({ method: "eth_requestAccounts" });
+    const chainIdHex = await window.ethereum.request({ method: "eth_chainId" });
+    const chainId = Number.parseInt(chainIdHex, 16);
+    const expectedDoctor = health?.doctor_address;
+
+    if (chainId !== 31337) {
+      throw new Error("Switch MetaMask to Hardhat Local (chain ID 31337) first.");
+    }
+    if (!accounts.length) {
+      throw new Error("MetaMask did not return an account.");
+    }
+    if (!expectedDoctor || accounts[0].toLowerCase() !== expectedDoctor.toLowerCase()) {
+      throw new Error("Select the imported Hardhat Account #1 doctor wallet in MetaMask.");
+    }
+
+    setWalletAddress(accounts[0]);
+    setWalletChainId(chainId);
+    const provider = new BrowserProvider(window.ethereum);
+    return provider.getSigner(accounts[0]);
   }
 
   async function login(event) {
@@ -133,6 +249,61 @@ useEffect(() => {
   }
 }
 
+async function walletLogin() {
+  if (!window.ethereum) {
+    showNotice("MetaMask was not found in this browser. Install or enable it, then reload this page.", "error");
+    return;
+  }
+
+  setBusy("wallet-login");
+  try {
+    const accounts = await window.ethereum.request({ method: "eth_requestAccounts" });
+    const chainIdHex = await window.ethereum.request({ method: "eth_chainId" });
+    const chainId = Number.parseInt(chainIdHex, 16);
+    if (!accounts.length) throw new Error("MetaMask did not return an account.");
+    if (chainId !== 31337) throw new Error("Switch MetaMask to Hardhat Local (chain ID 31337) before signing in.");
+
+    const address = accounts[0];
+    const challengeResult = await apiCall("/api/auth/challenge", {
+      method: "POST",
+      body: JSON.stringify({ address }),
+    });
+    if (!challengeResult.response.ok) {
+      throw new Error(challengeResult.data.detail || "Could not start wallet sign-in.");
+    }
+
+    const message = challengeResult.data.message;
+    const signature = await window.ethereum.request({
+      method: "personal_sign",
+      params: [hexlify(toUtf8Bytes(message)), address],
+    });
+    const verifyResult = await apiCall("/api/auth/verify", {
+      method: "POST",
+      body: JSON.stringify({ address, message, signature }),
+    });
+    if (!verifyResult.response.ok) {
+      throw new Error(verifyResult.data.detail || "Wallet sign-in could not be verified.");
+    }
+
+    const data = verifyResult.data;
+    sessionStorage.setItem("careledger-token", data.access_token);
+    sessionStorage.setItem("careledger-username", data.username);
+    sessionStorage.setItem("careledger-role", data.role);
+    setWalletAddress(address);
+    setWalletChainId(chainId);
+    setSession({ username: data.username, role: data.role });
+    setLoginPassword("");
+    showNotice(`Signed in as the ${data.role} wallet.`, "success");
+  } catch (error) {
+    showNotice(
+      error.code === 4001 ? "Wallet signature was cancelled." : (error.message || "Wallet sign-in failed."),
+      "error"
+    );
+  } finally {
+    setBusy("");
+  }
+}
+
 function logout() {
   sessionStorage.removeItem("careledger-token");
   sessionStorage.removeItem("careledger-username");
@@ -144,6 +315,8 @@ function logout() {
   setAudit([]);
   setConsentStatus(null);
   setResult(null);
+  setWalletAddress("");
+  setWalletChainId(null);
   setActivePage("home");
   showNotice("");
 }
@@ -151,9 +324,10 @@ function logout() {
   async function createRecord(event) {
     event.preventDefault();
     setBusy("record");
-    showNotice("Encrypting the synthetic record and registering its fingerprint…");
+    showNotice("Encrypting the synthetic record…");
 
     try {
+      const signer = await getPatientSigner();
       const { response, data } = await apiCall("/api/records", {
         method: "POST",
         body: JSON.stringify({
@@ -171,10 +345,34 @@ function logout() {
 
       if (!response.ok) throw new Error(data.detail || "Could not create record");
 
+      const writeContract = new Contract(
+        health.contract_address,
+        PATIENT_CONSENT_ABI,
+        signer
+      );
+      showNotice("Review and confirm record registration in MetaMask…");
+      const tx = await writeContract.registerRecord(data.record_id, data.fingerprint);
+      showNotice(`Registration transaction sent: ${tx.hash}. Waiting for confirmation…`);
+      const receipt = await tx.wait();
+      if (receipt.status !== 1) throw new Error("The registration transaction failed on-chain.");
+
+      const { response: confirmResponse, data: confirmData } = await apiCall(
+        "/api/records/confirm",
+        {
+          method: "POST",
+          body: JSON.stringify({ record_id: data.record_id, transaction_hash: tx.hash }),
+        }
+      );
+      if (!confirmResponse.ok) {
+        throw new Error(
+          `Wallet transaction confirmed (${tx.hash}), but the backend could not finalize the record: ${confirmData.detail || "confirmation failed"}`
+        );
+      }
+
       setRecordId(data.record_id);
       setConsentStatus(null);
-      setResult(data);
-      showNotice("Record encrypted and registered on the local blockchain.", "success");
+      setResult({ ...data, ...confirmData });
+      showNotice("Record encrypted and registered by your MetaMask wallet.", "success");
       await loadAudit();
       await loadRecords();
     } catch (error) {
@@ -187,9 +385,10 @@ function logout() {
   async function grantConsent(event) {
     event.preventDefault();
     setBusy("grant");
-    showNotice("Submitting the consent transaction…");
+    showNotice("Preparing the consent transaction…");
 
     try {
+      const signer = await getPatientSigner();
       const { response, data } = await apiCall("/api/consents", {
         method: "POST",
         body: JSON.stringify({
@@ -201,9 +400,26 @@ function logout() {
 
       if (!response.ok) throw new Error(data.detail || "Could not grant consent");
 
-      setResult(data);
+      const writeContract = new Contract(
+        health.contract_address,
+        PATIENT_CONSENT_ABI,
+        signer
+      );
+      const purposeHash = keccak256(toUtf8Bytes(purpose.trim()));
+      showNotice("Review and confirm the consent transaction in MetaMask…");
+      const tx = await writeContract.grantConsent(
+        data.record_id,
+        data.doctor,
+        purposeHash,
+        data.expires_at
+      );
+      showNotice(`Consent transaction sent: ${tx.hash}. Waiting for confirmation…`);
+      const receipt = await tx.wait();
+      if (receipt.status !== 1) throw new Error("The consent transaction failed on-chain.");
+
+      setResult({ ...data, status: "granted", transaction_hash: tx.hash });
       setConsentStatus({ status: "active", is_active: true, expires_at: data.expires_at });
-      showNotice("Consent granted and recorded on the local blockchain.", "success");
+      showNotice("Consent granted by your MetaMask wallet and recorded on-chain.", "success");
       await loadAudit();
     } catch (error) {
       showNotice(error.message, "error");
@@ -214,22 +430,35 @@ function logout() {
 
   async function requestAccess() {
     setBusy("access");
-    showNotice("Checking consent and record integrity…");
+    showNotice("Preparing the doctor access request…");
 
     try {
+      const signer = await getDoctorSigner();
+      const writeContract = new Contract(
+        health.contract_address,
+        PATIENT_CONSENT_ABI,
+        signer
+      );
+      const purposeHash = keccak256(toUtf8Bytes(purpose.trim()));
+      showNotice("Review and confirm the access request in MetaMask…");
+      const tx = await writeContract.requestAccess(recordId, purposeHash);
+      showNotice(`Access transaction sent: ${tx.hash}. Waiting for confirmation…`);
+      const receipt = await tx.wait();
+      if (receipt.status !== 1) throw new Error("The access transaction failed on-chain.");
+
       const { response, data } = await apiCall("/api/access", {
         method: "POST",
-        body: JSON.stringify({ record_id: recordId, purpose }),
+        body: JSON.stringify({ record_id: recordId, purpose, transaction_hash: tx.hash }),
       });
 
       setResult(data);
 
       if (response.status === 403) {
-        showNotice("Access denied: there is no active consent.", "denied");
+        showNotice("Access denied: there is no active consent. The denied request is recorded on-chain.", "denied");
       } else if (!response.ok) {
         throw new Error(data.detail || "Access request failed");
       } else {
-        showNotice("Access allowed. Integrity check passed.", "success");
+        showNotice("Access allowed. Your wallet request was confirmed and record integrity passed.", "success");
       }
 
       await loadAudit();
@@ -242,9 +471,10 @@ function logout() {
 
   async function revokeConsent() {
     setBusy("revoke");
-    showNotice("Submitting the revocation transaction…");
+    showNotice("Preparing the revocation transaction…");
 
     try {
+      const signer = await getPatientSigner();
       const { response, data } = await apiCall("/api/consents/revoke", {
         method: "POST",
         body: JSON.stringify({ record_id: recordId, purpose }),
@@ -252,9 +482,25 @@ function logout() {
 
       if (!response.ok) throw new Error(data.detail || "Could not revoke consent");
 
-      setResult(data);
+      const writeContract = new Contract(
+        health.contract_address,
+        PATIENT_CONSENT_ABI,
+        signer
+      );
+      const purposeHash = keccak256(toUtf8Bytes(purpose.trim()));
+      showNotice("Review and confirm the revocation transaction in MetaMask…");
+      const tx = await writeContract.revokeConsent(
+        data.record_id,
+        data.doctor,
+        purposeHash
+      );
+      showNotice(`Revocation transaction sent: ${tx.hash}. Waiting for confirmation…`);
+      const receipt = await tx.wait();
+      if (receipt.status !== 1) throw new Error("The revocation transaction failed on-chain.");
+
+      setResult({ ...data, status: "revoked", transaction_hash: tx.hash });
       setConsentStatus({ status: "revoked", is_active: false, expires_at: null });
-      showNotice("Consent revoked. Future access requests should be denied.", "success");
+      showNotice("Consent revoked by your MetaMask wallet. Future access should be denied.", "success");
       await loadAudit();
     } catch (error) {
       showNotice(error.message, "error");
@@ -328,11 +574,22 @@ function logout() {
       <section className="task-page">
         <div className="task-heading">
           <p className="eyebrow">LOCAL RESEARCH PROTOTYPE</p>
-          <h1>Sign in to CareLedger</h1>
-          <p>Use one of the local demo accounts to continue.</p>
+          <h1>Login in to CareLedger</h1>
+          <p>Login in with the patient or doctor wallet connected to this local demo.</p>
         </div>
 
         <article className="card task-card">
+          <button
+            className="primary"
+            type="button"
+            onClick={walletLogin}
+            disabled={busy === "wallet-login"}
+          >
+            {busy === "wallet-login" ? "Waiting for MetaMask…" : "Login in with MetaMask"}
+          </button>
+
+          <details className="demo-login">
+            <summary>Use demo password instead</summary>
           <form onSubmit={login}>
             <label>
               Demo account
@@ -358,9 +615,10 @@ function logout() {
             </label>
 
             <button className="primary" type="submit" disabled={busy === "login"}>
-              {busy === "login" ? "Signing in…" : "Sign in"}
+              {busy === "login" ? "Signing in…" : "Login"}
             </button>
           </form>
+          </details>
 
           {notice && (
             <div className={`notice ${noticeType}`} role="status">
@@ -388,9 +646,23 @@ function logout() {
           {chainOnline ? "Demo blockchain connected" : "Blockchain unavailable"}
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: "12px" }}>
-        <span>{session.username} · {session.role}</span>
+        <button
+          className="secondary"
+          type="button"
+          onClick={connectWallet}
+          disabled={busy === "wallet"}
+          title={walletChainId === 31337 ? "Connected to Hardhat Local" : "Connect to MetaMask"}
+        >
+          {busy === "wallet"
+            ? "Connecting…"
+            : walletAddress
+              ? `Wallet ${walletAddress.slice(0, 0)}…${walletAddress.slice(-8)}`
+              : "Connect MetaMask"}
+        </button>
+        {/* <span>{session.username} · {session.role}</span> */}
+         <span> {session.username} </span>
         <button className="secondary" type="button" onClick={logout}>
-          Sign out
+          Log out
         </button>
       </div>
       </header>

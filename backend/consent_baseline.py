@@ -7,7 +7,7 @@ from pathlib import Path
 
 import requests
 from web3 import Web3
-from main import contract, web3, DOCTOR_ACCOUNT, parse_record_id
+from main import contract, web3, DOCTOR_ADDRESS, parse_record_id
 
 API = "http://127.0.0.1:8000"
 ITERATIONS = 200
@@ -64,7 +64,7 @@ try:
     else:
         expires_at = int(status["expires_at"])
 
-    doctor = DOCTOR_ACCOUNT.address
+    doctor = DOCTOR_ADDRESS
     chain_now = int(web3.eth.get_block("latest")["timestamp"])
 
     # Temporary in-memory centralized baseline; it is not saved to the project DB.
