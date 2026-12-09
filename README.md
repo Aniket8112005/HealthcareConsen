@@ -127,7 +127,7 @@ From the `backend` folder, activate the virtual environment and run:
 python -m unittest discover -s tests -v
 ```
 
-These checks use a temporary SQLite database and test-only credentials. They cover HTTP login and wallet challenge routes, replay protection, role and wallet claims in login tokens, patient record ownership, envelope-key tampering, legacy-record compatibility, key rotation, and consistent responses for missing or non-owned records. They do not change the normal `backend/data/healthcare.db` or require a running Hardhat node.
+These checks use temporary SQLite databases and test-only credentials. They cover HTTP login and wallet challenge routes, replay protection, role and wallet claims in login tokens, patient record ownership, envelope-key tampering, legacy-record compatibility, key rotation, backup verification and restore, and consistent responses for missing or non-owned records. They do not change the normal `backend/data/healthcare.db` or require a running Hardhat node.
 
 ## Rotate the record-encryption master key
 
@@ -154,6 +154,19 @@ The rotation script is a dry run unless `--apply` is supplied. Stop the backend 
 
    The script creates a SQLite backup before writing and re-encrypts rows in a transaction. If any record cannot be decrypted, it stops without applying partial changes.
 5. After a successful rotation, remove the former key from `RECORD_ENCRYPTION_PREVIOUS_KEYS`, set `RECORD_ENCRYPTION_LEGACY_KEY_ID` to the new ID, keep the new key and ID, then restart the backend. Retain the backup securely until you verify the app can access existing records.
+
+## Verify and restore a database backup
+
+Stop the backend before restoring. A restore first verifies that every encrypted record in the backup can be decrypted with the configured keyring. The default command is a dry run; applying it creates a rollback snapshot of the current database before replacing it.
+
+For a pre-rotation backup, temporarily add its old key to `RECORD_ENCRYPTION_PREVIOUS_KEYS` and set `RECORD_ENCRYPTION_LEGACY_KEY_ID` to that old key ID. Keep the current key and ID set to the active version. Run these commands from the `backend` folder with `.venv` activated, substituting the backup filename:
+
+```bash
+python restore_database_backup.py "data/healthcare.backup-before-key-rotation-YYYYMMDD-HHMMSS.db"
+python restore_database_backup.py "data/healthcare.backup-before-key-rotation-YYYYMMDD-HHMMSS.db" --apply
+```
+
+The dry run must verify the expected record count before you use `--apply`. After restoring an older key version, run the key rotation dry run and `--apply` to rewrap the restored records under the current key. Then remove the old key from the active keyring, set `RECORD_ENCRYPTION_LEGACY_KEY_ID` to the current ID, restart the backend, and verify record access. Keep the restore-created rollback snapshot until verification succeeds.
 
 ## Performance evaluation
 

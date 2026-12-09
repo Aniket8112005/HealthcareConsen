@@ -43,6 +43,7 @@ os.environ.update(
 
 import main  # noqa: E402  (environment must be configured before importing the app)
 import rotate_record_keys  # noqa: E402
+import restore_database_backup  # noqa: E402
 
 
 def call_api(method, path, *, body=None, token=None):
@@ -425,6 +426,121 @@ class RecordEncryptionTests(unittest.TestCase):
                 main.master_keys = original_keys
                 main.master_ciphers = original_ciphers
                 main.cipher = original_cipher
+
+
+class DatabaseRestoreTests(unittest.TestCase):
+    @staticmethod
+    def create_database(path, records):
+        connection = sqlite3.connect(path)
+        try:
+            connection.execute(
+                "CREATE TABLE records (record_id TEXT PRIMARY KEY, nonce BLOB, "
+                "ciphertext BLOB, key_nonce BLOB, wrapped_key BLOB, key_version TEXT)"
+            )
+            for record_id, plaintext, legacy in records:
+                record_bytes = bytes.fromhex(record_id[2:])
+                if legacy:
+                    nonce = secrets.token_bytes(12)
+                    ciphertext = main.master_ciphers[main.CURRENT_KEY_ID].encrypt(
+                        nonce, plaintext, record_bytes
+                    )
+                    values = (record_id, nonce, ciphertext, None, None, None)
+                else:
+                    nonce, ciphertext, key_nonce, wrapped_key, key_version = (
+                        main.encrypt_record(record_bytes, plaintext)
+                    )
+                    values = (
+                        record_id, nonce, ciphertext, key_nonce, wrapped_key, key_version
+                    )
+                connection.execute(
+                    "INSERT INTO records VALUES (?, ?, ?, ?, ?, ?)", values
+                )
+            connection.commit()
+        finally:
+            connection.close()
+
+    def test_restore_dry_run_and_apply_preserve_encrypted_records(self):
+        with tempfile.TemporaryDirectory(
+            prefix="careledger-restore-test-", ignore_cleanup_errors=True
+        ) as folder:
+            root = Path(folder)
+            backup = root / "backup.db"
+            database = root / "healthcare.db"
+            old_records = [
+                ("0x" + "a1" * 32, b'{"legacy":true}', True),
+                ("0x" + "a2" * 32, b'{"envelope":true}', False),
+            ]
+            live_records = [("0x" + "b1" * 32, b'{"live":true}', False)]
+            self.create_database(backup, old_records)
+            self.create_database(database, live_records)
+
+            preview = restore_database_backup.restore_backup(backup, database)
+            self.assertEqual(preview["records_checked"], 2)
+            self.assertFalse(preview["restored"])
+            self.assertFalse(preview["rollback_snapshot_path"])
+
+            result = restore_database_backup.restore_backup(
+                backup, database, apply=True
+            )
+            self.assertEqual(result["records_checked"], 2)
+            self.assertTrue(result["restored"])
+            self.assertTrue(Path(result["rollback_snapshot_path"]).is_file())
+
+            connection = sqlite3.connect(database)
+            try:
+                connection.row_factory = sqlite3.Row
+                restored_rows = connection.execute(
+                    "SELECT * FROM records ORDER BY record_id"
+                ).fetchall()
+            finally:
+                connection.close()
+            self.assertEqual(len(restored_rows), 2)
+            for row, expected in zip(restored_rows, old_records):
+                record_id = bytes.fromhex(row["record_id"][2:])
+                self.assertEqual(
+                    main.decrypt_record(record_id, row), expected[1]
+                )
+
+    def test_corrupt_backup_is_rejected_before_live_database_changes(self):
+        with tempfile.TemporaryDirectory(
+            prefix="careledger-restore-reject-", ignore_cleanup_errors=True
+        ) as folder:
+            root = Path(folder)
+            backup = root / "corrupt-backup.db"
+            database = root / "healthcare.db"
+            self.create_database(
+                backup, [("0x" + "c1" * 32, b'{"backup":true}', False)]
+            )
+            self.create_database(
+                database, [("0x" + "d1" * 32, b'{"live":true}', False)]
+            )
+            connection = sqlite3.connect(backup)
+            try:
+                row = connection.execute(
+                    "SELECT ciphertext FROM records"
+                ).fetchone()
+                corrupt_ciphertext = bytearray(row[0])
+                corrupt_ciphertext[0] ^= 1
+                connection.execute(
+                    "UPDATE records SET ciphertext = ?", (bytes(corrupt_ciphertext),)
+                )
+                connection.commit()
+            finally:
+                connection.close()
+
+            with self.assertRaises(InvalidTag):
+                restore_database_backup.restore_backup(
+                    backup, database, apply=True
+                )
+
+            connection = sqlite3.connect(database)
+            try:
+                live_id = connection.execute(
+                    "SELECT record_id FROM records"
+                ).fetchone()[0]
+            finally:
+                connection.close()
+            self.assertEqual(live_id, "0x" + "d1" * 32)
 
 
 class ApiIntegrationSecurityTests(unittest.TestCase):
