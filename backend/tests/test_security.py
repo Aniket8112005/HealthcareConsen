@@ -1,11 +1,14 @@
 """Backend security regression tests using an isolated temporary SQLite database."""
 
 import base64
+import asyncio
+import json
 import os
 import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from urllib.parse import urlencode
 
 from eth_account import Account
 from eth_account.messages import encode_defunct
@@ -34,6 +37,54 @@ os.environ.update(
 )
 
 import main  # noqa: E402  (environment must be configured before importing the app)
+
+
+def call_api(method, path, *, body=None, token=None):
+    """Send a real ASGI HTTP request without requiring an external test client."""
+    raw_body = json.dumps(body).encode("utf-8") if body is not None else b""
+    request_messages = [
+        {"type": "http.request", "body": raw_body, "more_body": False}
+    ]
+    response_messages = []
+
+    async def receive():
+        if request_messages:
+            return request_messages.pop(0)
+        await asyncio.Event().wait()
+
+    async def send(message):
+        response_messages.append(message)
+
+    headers = [(b"host", b"testserver")]
+    if body is not None:
+        headers.append((b"content-type", b"application/json"))
+    if token:
+        headers.append((b"authorization", f"Bearer {token}".encode("ascii")))
+
+    path_only, separator, query = path.partition("?")
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "method": method,
+        "scheme": "http",
+        "path": path_only,
+        "raw_path": path_only.encode("ascii"),
+        "query_string": query.encode("ascii") if separator else b"",
+        "root_path": "",
+        "headers": headers,
+        "server": ("testserver", 80),
+        "client": ("127.0.0.1", 12345),
+    }
+
+    asyncio.run(main.app(scope, receive, send))
+    start = next(message for message in response_messages if message["type"] == "http.response.start")
+    response_body = b"".join(
+        message.get("body", b"")
+        for message in response_messages
+        if message["type"] == "http.response.body"
+    )
+    return start["status"], json.loads(response_body) if response_body else None
 
 
 class AuthenticationSecurityTests(unittest.TestCase):
@@ -157,6 +208,100 @@ class RecordOwnershipSecurityTests(unittest.TestCase):
                 main.require_patient_owns_record(record_id, "patient")
             errors.append((raised.exception.status_code, raised.exception.detail))
         self.assertEqual(errors[0], errors[1])
+
+
+class ApiIntegrationSecurityTests(unittest.TestCase):
+    def login(self, username, password):
+        status, payload = call_api(
+            "POST",
+            "/api/auth/login",
+            body={"username": username, "password": password},
+        )
+        return status, payload
+
+    def test_login_route_issues_bearer_token_and_rejects_wrong_password(self):
+        status, payload = self.login("patient", "test-patient-password")
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["role"], "patient")
+        self.assertTrue(payload["access_token"])
+
+        status, payload = self.login("patient", "wrong-password")
+        self.assertEqual(status, 401)
+        self.assertIn("detail", payload)
+
+    def test_doctor_token_cannot_create_patient_record(self):
+        status, payload = self.login("doctor", "test-doctor-password")
+        self.assertEqual(status, 200)
+
+        status, payload = call_api(
+            "POST",
+            "/api/records",
+            body={
+                "patient_id": "P001",
+                "resource": {"resourceType": "DiagnosticReport"},
+            },
+            token=payload["access_token"],
+        )
+        self.assertEqual(status, 403)
+        self.assertIn("patient demo role", payload["detail"])
+
+    def test_patient_api_hides_another_patients_record(self):
+        status, login_payload = self.login("patient", "test-patient-password")
+        self.assertEqual(status, 200)
+        record_id = "0x" + "22" * 32
+        missing_id = "0x" + "44" * 32
+        original_require_chain = main.require_chain
+        main.require_chain = lambda: None
+        try:
+            query = urlencode({"record_id": record_id, "purpose": "Treatment"})
+            denied_status, denied_payload = call_api(
+                "GET", f"/api/consents/status?{query}", token=login_payload["access_token"]
+            )
+            missing_query = urlencode({"record_id": missing_id, "purpose": "Treatment"})
+            missing_status, missing_payload = call_api(
+                "GET", f"/api/consents/status?{missing_query}", token=login_payload["access_token"]
+            )
+        finally:
+            main.require_chain = original_require_chain
+
+        self.assertEqual((denied_status, denied_payload), (missing_status, missing_payload))
+        self.assertEqual(denied_status, 404)
+
+    def test_wallet_challenge_and_verify_routes_reject_replay(self):
+        account = Account.create()
+        address = Account.from_key(account.key).address
+        username = "api_test_wallet"
+        main.register_wallet(address, username, "patient", "PTST")
+        main.WALLET_USERS_BY_USERNAME[username] = main.WALLET_USERS_BY_ADDRESS[address.lower()]
+        try:
+            status, challenge_payload = call_api(
+                "POST", "/api/auth/challenge", body={"address": address}
+            )
+            self.assertEqual(status, 200)
+            signature = Account.sign_message(
+                encode_defunct(text=challenge_payload["message"]),
+                private_key=account.key,
+            ).signature.hex()
+            verify_body = {
+                "address": address,
+                "message": challenge_payload["message"],
+                "signature": signature,
+            }
+
+            status, verify_payload = call_api(
+                "POST", "/api/auth/verify", body=verify_body
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(verify_payload["username"], username)
+
+            status, replay_payload = call_api(
+                "POST", "/api/auth/verify", body=verify_body
+            )
+            self.assertEqual(status, 401)
+            self.assertIn("already used", replay_payload["detail"])
+        finally:
+            main.WALLET_USERS_BY_ADDRESS.pop(address.lower(), None)
+            main.WALLET_USERS_BY_USERNAME.pop(username, None)
 
 
 if __name__ == "__main__":

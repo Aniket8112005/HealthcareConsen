@@ -125,7 +125,7 @@ From the `backend` folder, activate the virtual environment and run:
 python -m unittest discover -s tests -v
 ```
 
-These checks use a temporary SQLite database and test-only credentials. They cover wallet challenge replay protection, role and wallet claims in login tokens, patient record ownership, and consistent responses for missing or non-owned records. They do not change the normal `backend/data/healthcare.db`.
+These checks use a temporary SQLite database and test-only credentials. They cover HTTP login and wallet challenge routes, replay protection, role and wallet claims in login tokens, patient record ownership, and consistent responses for missing or non-owned records. They do not change the normal `backend/data/healthcare.db` or require a running Hardhat node.
 
 ## Performance evaluation
 
