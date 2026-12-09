@@ -63,7 +63,9 @@ npx hardhat build
 npx hardhat ignition deploy ignition/modules/PatientConsent.ts --network localhost
 ```
 
-Copy the deployed address printed by Ignition into `CONTRACT_ADDRESS` in `backend/.env`. Set `PATIENT_WALLET_ADDRESS` and `DOCTOR_WALLET_ADDRESS` to the public addresses for Hardhat Account #0 and Account #1 shown by `npx hardhat node`. The backend uses these public addresses to verify wallet transactions; it does not need wallet private keys. Keep `RECORD_ENCRYPTION_KEY`, passwords, and `JWT_SECRET_KEY` local in `.env`; never commit or share their values.
+Copy the deployed address printed by Ignition into `CONTRACT_ADDRESS` in `backend/.env`. Set `PATIENT_WALLET_ADDRESS` and `DOCTOR_WALLET_ADDRESS` to the public addresses for Hardhat Account #0 and Account #1 shown by `npx hardhat node`. The backend uses public addresses to verify wallet transactions; it does not need wallet private keys.
+
+To enroll more local demo users, add their public wallet addresses as comma-separated values in `ADDITIONAL_PATIENT_WALLET_ADDRESSES` and `ADDITIONAL_DOCTOR_WALLET_ADDRESSES` in your private `backend/.env`. For example, the first extra patient becomes `patient2` with sample ID `P002`; the first extra doctor becomes `doctor2`. The next ones become `patient3`/`P003`, `doctor3`, and so on. The matching wallets must be available in MetaMask on Hardhat Local. Use only disposable local development accounts. Never put private keys in `.env.example`, source files, or GitHub; keep encryption keys, passwords, and `JWT_SECRET_KEY` private in `.env`.
 
 If the Hardhat node stops or the computer restarts, deploy again and update `CONTRACT_ADDRESS`. Records from the previous chain session are no longer valid on the new chain. Create fresh sample records after redeployment.
 

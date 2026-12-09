@@ -26,6 +26,14 @@ async function apiCall(path, options = {}) {
   return { response, data };
 }
 
+function clearStoredSession() {
+  sessionStorage.removeItem("careledger-token");
+  sessionStorage.removeItem("careledger-username");
+  sessionStorage.removeItem("careledger-role");
+  sessionStorage.removeItem("careledger-wallet-address");
+  sessionStorage.removeItem("careledger-patient-id");
+}
+
 export default function App() {
   const [activePage, setActivePage] = useState("home");
   const [health, setHealth] = useState(null);
@@ -34,6 +42,7 @@ export default function App() {
   const [records, setRecords] = useState([]);
   const [recordId, setRecordId] = useState("");
   const [patientId, setPatientId] = useState("P001");
+  const [selectedDoctorAddress, setSelectedDoctorAddress] = useState("");
   const [reportText, setReportText] = useState("Synthetic demo result.");
   const [purpose, setPurpose] = useState("Treatment");
   const [expiry, setExpiry] = useState(24);
@@ -47,7 +56,11 @@ export default function App() {
   const token = sessionStorage.getItem("careledger-token");
   const username = sessionStorage.getItem("careledger-username");
   const role = sessionStorage.getItem("careledger-role");
-  return token && username && role ? { username, role } : null;
+  const walletAddress = sessionStorage.getItem("careledger-wallet-address");
+  const patientId = sessionStorage.getItem("careledger-patient-id");
+  return token && username && role && walletAddress
+    ? { username, role, walletAddress, patientId }
+    : null;
 });
 const [loginUsername, setLoginUsername] = useState("patient");
 const [loginPassword, setLoginPassword] = useState("");
@@ -85,13 +98,62 @@ const [loginPassword, setLoginPassword] = useState("");
 
 useEffect(() => {
   const ethereum = window.ethereum;
+  const expectedWallet = sessionStorage.getItem("careledger-wallet-address");
+  if (!ethereum || !expectedWallet) return;
+
+  ethereum.request({ method: "eth_accounts" }).then(async (accounts) => {
+    const chainIdHex = await ethereum.request({ method: "eth_chainId" });
+    const chainId = Number.parseInt(chainIdHex, 16);
+    const currentWallet = accounts?.[0] || "";
+
+    if (
+      !currentWallet ||
+      currentWallet.toLowerCase() !== expectedWallet.toLowerCase() ||
+      chainId !== 31337
+    ) {
+      clearStoredSession();
+      window.location.reload();
+      return;
+    }
+
+    setWalletAddress(currentWallet);
+    setWalletChainId(chainId);
+  }).catch(() => {
+    clearStoredSession();
+    window.location.reload();
+  });
+}, []);
+
+useEffect(() => {
+  if (!selectedDoctorAddress && health?.doctors?.length) {
+    setSelectedDoctorAddress(health.doctors[0].address);
+  }
+}, [health, selectedDoctorAddress]);
+
+useEffect(() => {
+  const ethereum = window.ethereum;
   if (!ethereum?.on) return undefined;
 
   const handleAccountsChanged = (accounts) => {
-    setWalletAddress(accounts?.[0] || "");
+    const activeWallet = sessionStorage.getItem("careledger-wallet-address");
+    const selectedWallet = accounts?.[0] || "";
+
+    if (activeWallet && selectedWallet.toLowerCase() !== activeWallet.toLowerCase()) {
+      clearStoredSession();
+      window.location.reload();
+      return;
+    }
+
+    setWalletAddress(selectedWallet);
   };
   const handleChainChanged = (chainIdHex) => {
-    setWalletChainId(Number.parseInt(chainIdHex, 16));
+    const chainId = Number.parseInt(chainIdHex, 16);
+    setWalletChainId(chainId);
+
+    if (sessionStorage.getItem("careledger-token") && chainId !== 31337) {
+      clearStoredSession();
+      window.location.reload();
+    }
   };
 
   ethereum.on("accountsChanged", handleAccountsChanged);
@@ -111,6 +173,10 @@ useEffect(() => {
   if (session.role === "patient") {
     loadRecords();
   }
+}, [session]);
+
+useEffect(() => {
+  if (session?.patientId) setPatientId(session.patientId);
 }, [session]);
 
   function showNotice(text, type = "info") {
@@ -161,7 +227,7 @@ useEffect(() => {
     const accounts = await window.ethereum.request({ method: "eth_requestAccounts" });
     const chainIdHex = await window.ethereum.request({ method: "eth_chainId" });
     const chainId = Number.parseInt(chainIdHex, 16);
-    const expectedPatient = health?.patient_address;
+    const expectedPatient = session?.walletAddress;
 
     if (chainId !== 31337) {
       throw new Error("Switch MetaMask to Hardhat Local (chain ID 31337) first.");
@@ -170,7 +236,7 @@ useEffect(() => {
       throw new Error("MetaMask did not return an account.");
     }
     if (!expectedPatient || accounts[0].toLowerCase() !== expectedPatient.toLowerCase()) {
-      throw new Error("Select the imported Hardhat Account #0 patient wallet in MetaMask.");
+      throw new Error("Select the same enrolled patient wallet you used to sign in.");
     }
 
     setWalletAddress(accounts[0]);
@@ -187,7 +253,7 @@ useEffect(() => {
     const accounts = await window.ethereum.request({ method: "eth_requestAccounts" });
     const chainIdHex = await window.ethereum.request({ method: "eth_chainId" });
     const chainId = Number.parseInt(chainIdHex, 16);
-    const expectedDoctor = health?.doctor_address;
+    const expectedDoctor = session?.walletAddress;
 
     if (chainId !== 31337) {
       throw new Error("Switch MetaMask to Hardhat Local (chain ID 31337) first.");
@@ -196,7 +262,7 @@ useEffect(() => {
       throw new Error("MetaMask did not return an account.");
     }
     if (!expectedDoctor || accounts[0].toLowerCase() !== expectedDoctor.toLowerCase()) {
-      throw new Error("Select the imported Hardhat Account #1 doctor wallet in MetaMask.");
+      throw new Error("Select the same enrolled doctor wallet you used to sign in.");
     }
 
     setWalletAddress(accounts[0]);
@@ -238,10 +304,14 @@ useEffect(() => {
     sessionStorage.setItem("careledger-token", data.access_token);
     sessionStorage.setItem("careledger-username", data.username);
     sessionStorage.setItem("careledger-role", data.role);
+    sessionStorage.setItem("careledger-wallet-address", data.wallet_address);
+    if (data.patient_id) sessionStorage.setItem("careledger-patient-id", data.patient_id);
+    else sessionStorage.removeItem("careledger-patient-id");
 
-    setSession({ username: data.username, role: data.role });
+    setSession({ username: data.username, role: data.role, walletAddress: data.wallet_address, patientId: data.patient_id });
+    if (data.patient_id) setPatientId(data.patient_id);
     setLoginPassword("");
-    showNotice(`Signed in as the ${data.role} demo user.`, "success");
+    showNotice(`Signed in as ${data.username} (${data.role}).`, "success");
   } catch (error) {
     showNotice(error.message, "error");
   } finally {
@@ -289,11 +359,15 @@ async function walletLogin() {
     sessionStorage.setItem("careledger-token", data.access_token);
     sessionStorage.setItem("careledger-username", data.username);
     sessionStorage.setItem("careledger-role", data.role);
+    sessionStorage.setItem("careledger-wallet-address", data.wallet_address);
+    if (data.patient_id) sessionStorage.setItem("careledger-patient-id", data.patient_id);
+    else sessionStorage.removeItem("careledger-patient-id");
     setWalletAddress(address);
     setWalletChainId(chainId);
-    setSession({ username: data.username, role: data.role });
+    setSession({ username: data.username, role: data.role, walletAddress: data.wallet_address, patientId: data.patient_id });
+    if (data.patient_id) setPatientId(data.patient_id);
     setLoginPassword("");
-    showNotice(`Signed in as the ${data.role} wallet.`, "success");
+    showNotice(`Signed in as ${data.username} (${data.role}).`, "success");
   } catch (error) {
     showNotice(
       error.code === 4001 ? "Wallet signature was cancelled." : (error.message || "Wallet sign-in failed."),
@@ -304,10 +378,8 @@ async function walletLogin() {
   }
 }
 
-function logout() {
-  sessionStorage.removeItem("careledger-token");
-  sessionStorage.removeItem("careledger-username");
-  sessionStorage.removeItem("careledger-role");
+async function logout() {
+  clearStoredSession();
 
   setSession(null);
   setRecordId("");
@@ -319,6 +391,21 @@ function logout() {
   setWalletChainId(null);
   setActivePage("home");
   showNotice("");
+
+  if (!window.ethereum?.request) return;
+
+  try {
+    await window.ethereum.request({
+      method: "wallet_revokePermissions",
+      params: [{ eth_accounts: {} }],
+    });
+    showNotice("Signed out of CareLedger and disconnected MetaMask from this site.", "success");
+  } catch {
+    showNotice(
+      "Signed out of CareLedger. This wallet could not revoke the site permission in-app; disconnect localhost:5173 in the wallet’s site permissions if you also want to remove it there.",
+      "info"
+    );
+  }
 }
 
   async function createRecord(event) {
@@ -394,6 +481,7 @@ function logout() {
         body: JSON.stringify({
           record_id: recordId,
           purpose,
+          doctor_address: selectedDoctorAddress,
           expires_in_hours: Number(expiry),
         }),
       });
@@ -477,7 +565,7 @@ function logout() {
       const signer = await getPatientSigner();
       const { response, data } = await apiCall("/api/consents/revoke", {
         method: "POST",
-        body: JSON.stringify({ record_id: recordId, purpose }),
+        body: JSON.stringify({ record_id: recordId, purpose, doctor_address: selectedDoctorAddress }),
       });
 
       if (!response.ok) throw new Error(data.detail || "Could not revoke consent");
@@ -517,7 +605,7 @@ function logout() {
 
     setBusy("status");
     try {
-      const query = new URLSearchParams({ record_id: recordId, purpose });
+      const query = new URLSearchParams({ record_id: recordId, purpose, doctor_address: selectedDoctorAddress });
       const { response, data } = await apiCall(`/api/consents/status?${query}`);
       if (!response.ok) throw new Error(data.detail || "Could not check permission status");
       setConsentStatus(data);
@@ -574,8 +662,8 @@ function logout() {
       <section className="task-page">
         <div className="task-heading">
           <p className="eyebrow">LOCAL RESEARCH PROTOTYPE</p>
-          <h1>Login in to CareLedger</h1>
-          <p>Login in with the patient or doctor wallet connected to this local demo.</p>
+          <h1>Sign in to CareLedger</h1>
+          <p>Sign in with an enrolled patient or doctor wallet.</p>
         </div>
 
         <article className="card task-card">
@@ -585,8 +673,9 @@ function logout() {
             onClick={walletLogin}
             disabled={busy === "wallet-login"}
           >
-            {busy === "wallet-login" ? "Waiting for MetaMask…" : "Login in with MetaMask"}
+            {busy === "wallet-login" ? "Waiting for MetaMask…" : "Sign in with MetaMask"}
           </button>
+          <p className="card-copy">Choose an enrolled wallet in MetaMask. Sign-in requests a message signature only; it does not send a transaction.</p>
 
           <details className="demo-login">
             <summary>Use demo password instead</summary>
@@ -656,11 +745,10 @@ function logout() {
           {busy === "wallet"
             ? "Connecting…"
             : walletAddress
-              ? `Wallet ${walletAddress.slice(0, 0)}…${walletAddress.slice(-8)}`
+              ? `Wallet ${session.walletAddress.slice(0, 0)}…${session.walletAddress.slice(-6)}`
               : "Connect MetaMask"}
         </button>
-        {/* <span>{session.username} · {session.role}</span> */}
-         <span> {session.username} </span>
+         <span>{session.username}({session.role})</span>
         <button className="secondary" type="button" onClick={logout}>
           Log out
         </button>
@@ -748,7 +836,7 @@ function logout() {
             <div className="step">PATIENT · SAMPLE DATA</div><h2>Record details</h2>
             <p className="card-copy">Enter fictional details. The demo encrypts this record and saves a fingerprint for later verification.</p>
             <form onSubmit={createRecord}>
-              <label>Sample patient ID<input value={patientId} onChange={(event) => setPatientId(event.target.value)} required /></label>
+              <label>Assigned sample patient ID<input value={session.patientId || patientId} readOnly required /></label>
               <label>Sample report result<textarea value={reportText} onChange={(event) => setReportText(event.target.value)} rows="4" required /></label>
               <button className="primary" disabled={busy !== ""}>{busy === "record" ? "Saving sample…" : "Save sample record"}</button>
             </form>
@@ -759,8 +847,9 @@ function logout() {
             <p className="card-copy">Allow the demo doctor to access one record for a specific reason and time period. You can remove permission later.</p>
             <form onSubmit={grantConsent}>
               <label>Record ID<input value={recordId} onChange={(event) => { setRecordId(event.target.value); setConsentStatus(null); }} placeholder="Create a record first, or paste its ID" required /></label>
+              <label>Doctor to authorize<select value={selectedDoctorAddress} onChange={(event) => { setSelectedDoctorAddress(event.target.value); setConsentStatus(null); }} required><option value="" disabled>Select an enrolled doctor</option>{(health?.doctors || []).map((doctor) => <option key={doctor.address} value={doctor.address}>{doctor.username} · {doctor.address.slice(0, 6)}…{doctor.address.slice(-4)}</option>)}</select></label>
               <div className="form-row"><label>Reason for access<select value={purpose} onChange={(event) => { setPurpose(event.target.value); setConsentStatus(null); }}><option value="Treatment">Treatment</option><option value="Research">Research</option></select></label><label>Permission lasts (hours)<input type="number" min="1" max="720" value={expiry} onChange={(event) => setExpiry(event.target.value)} required /></label></div>
-              <button className="primary" disabled={busy !== "" || !recordId}>{busy === "grant" ? "Saving permission…" : "Allow doctor access"}</button>
+              <button className="primary" disabled={busy !== "" || !recordId || !selectedDoctorAddress}>{busy === "grant" ? "Saving permission…" : "Allow doctor access"}</button>
             </form>
             <button className="secondary danger" onClick={revokeConsent} disabled={busy !== "" || !recordId}>{busy === "revoke" ? "Removing permission…" : "Remove permission"}</button>
             <div className="consent-status-card">
@@ -773,7 +862,7 @@ function logout() {
             <p className="card-copy">The demo checks whether permission is active for this record and reason. If allowed, it verifies and displays the sample report.</p>
             <label>Record ID<input value={recordId} onChange={(event) => setRecordId(event.target.value)} placeholder="Create a record first, or paste its ID" required /></label>
             <label>Reason for access<select value={purpose} onChange={(event) => setPurpose(event.target.value)}><option value="Treatment">Treatment</option><option value="Research">Research</option></select></label>
-            <div className="doctor-box"><span>Demo provider identity</span><code>{health?.contract_address ? "Local test account" : "Waiting for service…"}</code></div>
+            <div className="doctor-box"><span>Signed-in doctor wallet</span><code>{session.walletAddress || "Wallet address unavailable"}</code></div>
             <button className="primary" onClick={requestAccess} disabled={busy !== "" || !recordId}>{busy === "access" ? "Checking permission…" : "Check record access"}</button>
             {result?.record && (
               <section className="clinical-result">

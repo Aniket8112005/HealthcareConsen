@@ -50,27 +50,71 @@ PASSWORD_HASHER = PasswordHash.recommended()
 JWT_ALGORITHM = "HS256"
 TOKEN_TTL_MINUTES = 30
 
-DEMO_USERS = {
-    os.getenv("DEMO_PATIENT_USERNAME", "patient").strip().lower(): {
-        "role": "patient",
-        "patient_id": os.getenv("DEMO_PATIENT_ID", "P001"),
-        "password_hash": PASSWORD_HASHER.hash(
-            required_env("DEMO_PATIENT_PASSWORD")
-        ),
-    },
-    os.getenv("DEMO_DOCTOR_USERNAME", "doctor").strip().lower(): {
-        "role": "doctor",
-        "password_hash": PASSWORD_HASHER.hash(
-            required_env("DEMO_DOCTOR_PASSWORD")
-        ),
-    },
-}
-
 RPC_URL = os.getenv("RPC_URL", "http://127.0.0.1:8545")
 EXPECTED_CHAIN_ID = int(os.getenv("EXPECTED_CHAIN_ID", "31337"))
 CONTRACT_ADDRESS = Web3.to_checksum_address(required_env("CONTRACT_ADDRESS"))
 PATIENT_ADDRESS = Web3.to_checksum_address(required_env("PATIENT_WALLET_ADDRESS"))
 DOCTOR_ADDRESS = Web3.to_checksum_address(required_env("DOCTOR_WALLET_ADDRESS"))
+
+
+def additional_wallet_addresses(name: str) -> list[str]:
+    addresses = []
+    for value in os.getenv(name, "").split(","):
+        value = value.strip()
+        if value:
+            try:
+                addresses.append(Web3.to_checksum_address(value))
+            except ValueError as error:
+                raise RuntimeError(f"{name} contains an invalid wallet address") from error
+    return addresses
+
+
+PATIENT_USERNAME = os.getenv("DEMO_PATIENT_USERNAME", "patient").strip().lower()
+DOCTOR_USERNAME = os.getenv("DEMO_DOCTOR_USERNAME", "doctor").strip().lower()
+PATIENT_ID = os.getenv("DEMO_PATIENT_ID", "P001")
+
+WALLET_USERS_BY_ADDRESS: dict[str, dict[str, str]] = {}
+
+
+def register_wallet(address: str, username: str, role: str, patient_id: str | None = None):
+    key = address.lower()
+    if key in WALLET_USERS_BY_ADDRESS or any(
+        user["username"] == username for user in WALLET_USERS_BY_ADDRESS.values()
+    ):
+        raise RuntimeError("A wallet address or username is configured more than once")
+    user = {"username": username, "role": role, "wallet_address": address}
+    if patient_id is not None:
+        user["patient_id"] = patient_id
+    WALLET_USERS_BY_ADDRESS[key] = user
+
+
+register_wallet(PATIENT_ADDRESS, PATIENT_USERNAME, "patient", PATIENT_ID)
+register_wallet(DOCTOR_ADDRESS, DOCTOR_USERNAME, "doctor")
+
+for index, address in enumerate(additional_wallet_addresses("ADDITIONAL_PATIENT_WALLET_ADDRESSES"), start=2):
+    register_wallet(address, f"patient{index}", "patient", f"P{index:03d}")
+
+for index, address in enumerate(additional_wallet_addresses("ADDITIONAL_DOCTOR_WALLET_ADDRESSES"), start=2):
+    register_wallet(address, f"doctor{index}", "doctor")
+
+WALLET_USERS_BY_USERNAME = {
+    user["username"]: user for user in WALLET_USERS_BY_ADDRESS.values()
+}
+
+DEMO_USERS = {
+    PATIENT_USERNAME: {
+        **WALLET_USERS_BY_USERNAME[PATIENT_USERNAME],
+        "password_hash": PASSWORD_HASHER.hash(
+            required_env("DEMO_PATIENT_PASSWORD")
+        ),
+    },
+    DOCTOR_USERNAME: {
+        **WALLET_USERS_BY_USERNAME[DOCTOR_USERNAME],
+        "password_hash": PASSWORD_HASHER.hash(
+            required_env("DEMO_DOCTOR_PASSWORD")
+        ),
+    },
+}
 
 encryption_key = base64.urlsafe_b64decode(required_env("RECORD_ENCRYPTION_KEY"))
 if len(encryption_key) != 32:
@@ -115,11 +159,14 @@ class WalletVerifyInput(BaseModel):
     signature: str = Field(min_length=1, max_length=200)
 
 
-def create_login_token(username: str, role: str) -> dict[str, Any]:
+def create_login_token(username: str) -> dict[str, Any]:
+    user = WALLET_USERS_BY_USERNAME[username]
+    role = user["role"]
     token = jwt.encode(
         {
             "sub": username,
             "role": role,
+            "wallet_address": user["wallet_address"],
             "exp": datetime.now(timezone.utc)
             + timedelta(minutes=TOKEN_TTL_MINUTES),
         },
@@ -131,6 +178,8 @@ def create_login_token(username: str, role: str) -> dict[str, Any]:
         "token_type": "bearer",
         "username": username,
         "role": role,
+        "wallet_address": user["wallet_address"],
+        "patient_id": user.get("patient_id"),
         "expires_in_minutes": TOKEN_TTL_MINUTES,
     }
 
@@ -149,7 +198,7 @@ def login(request: LoginInput):
             detail="Invalid username or password",
         )
 
-    return create_login_token(username, user["role"])
+    return create_login_token(username)
 
 
 @app.post("/api/auth/challenge")
@@ -159,14 +208,11 @@ def create_wallet_challenge(request: WalletChallengeInput):
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid wallet address.")
 
-    if address.lower() == PATIENT_ADDRESS.lower():
-        username = os.getenv("DEMO_PATIENT_USERNAME", "patient").strip().lower()
-    elif address.lower() == DOCTOR_ADDRESS.lower():
-        username = os.getenv("DEMO_DOCTOR_USERNAME", "doctor").strip().lower()
-    else:
+    user = WALLET_USERS_BY_ADDRESS.get(address.lower())
+    if user is None:
         raise HTTPException(
             status_code=403,
-            detail="This wallet is not configured as the demo patient or doctor.",
+            detail="This wallet is not enrolled as a demo patient or doctor.",
         )
 
     now = int(datetime.now(timezone.utc).timestamp())
@@ -175,7 +221,7 @@ def create_wallet_challenge(request: WalletChallengeInput):
     message = (
         "CareLedger wallet sign-in\n"
         f"Wallet: {address}\n"
-        f"Role: {DEMO_USERS[username]['role']}\n"
+        f"Role: {user['role']}\n"
         f"Chain ID: {EXPECTED_CHAIN_ID}\n"
         f"Nonce: {nonce}\n"
         f"Issued at: {datetime.fromtimestamp(now, timezone.utc).isoformat()}\n"
@@ -233,17 +279,10 @@ def verify_wallet_login(request: WalletVerifyInput):
             raise HTTPException(status_code=401, detail="Sign-in request was already used.")
         connection.commit()
 
-    if address.lower() == PATIENT_ADDRESS.lower():
-        username = os.getenv("DEMO_PATIENT_USERNAME", "patient").strip().lower()
-    elif address.lower() == DOCTOR_ADDRESS.lower():
-        username = os.getenv("DEMO_DOCTOR_USERNAME", "doctor").strip().lower()
-    else:
-        raise HTTPException(status_code=403, detail="This wallet is not configured for sign-in.")
-
-    user = DEMO_USERS.get(username)
+    user = WALLET_USERS_BY_ADDRESS.get(address.lower())
     if user is None:
-        raise HTTPException(status_code=403, detail="Wallet role is not configured.")
-    return create_login_token(username, user["role"])
+        raise HTTPException(status_code=403, detail="This wallet is not configured for sign-in.")
+    return create_login_token(user["username"])
 
 def get_current_user(
     credentials: HTTPAuthorizationCredentials | None = Depends(security),
@@ -270,15 +309,18 @@ def get_current_user(
 
     username = payload.get("sub")
     role = payload.get("role")
-    user = DEMO_USERS.get(username) if isinstance(username, str) else None
+    wallet_address = payload.get("wallet_address")
+    user = WALLET_USERS_BY_USERNAME.get(username) if isinstance(username, str) else None
 
-    if user is None or user["role"] != role:
+    if (
+        user is None
+        or user["role"] != role
+        or not isinstance(wallet_address, str)
+        or user["wallet_address"].lower() != wallet_address.lower()
+    ):
         raise HTTPException(status_code=401, detail="Invalid login.")
 
-    current_user = {"username": username, "role": role}
-    if role == "patient":
-        current_user["patient_id"] = user["patient_id"]
-    return current_user
+    return dict(user)
 
 
 def require_role(role: str):
@@ -442,6 +484,19 @@ def require_patient_owns_record(record_id: str, username: str) -> str:
     return normalized_id
 
 
+def resolve_doctor_address(address: str | None) -> str:
+    if not address:
+        return DOCTOR_ADDRESS
+    try:
+        normalized = Web3.to_checksum_address(address)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid doctor wallet address.")
+    user = WALLET_USERS_BY_ADDRESS.get(normalized.lower())
+    if user is None or user["role"] != "doctor":
+        raise HTTPException(status_code=400, detail="Choose an enrolled doctor wallet.")
+    return normalized
+
+
 def add_audit(
     record_id: str,
     action: str,
@@ -479,6 +534,7 @@ class RecordConfirmationInput(BaseModel):
 class AccessInput(BaseModel):
     record_id: str
     purpose: str = Field(min_length=1, max_length=80)
+    doctor_address: str | None = None
 
 
 class AccessConfirmationInput(AccessInput):
@@ -497,6 +553,12 @@ def home():
 @app.get("/api/health")
 def health():
     connected = web3.is_connected()
+    patients = [
+        user for user in WALLET_USERS_BY_ADDRESS.values() if user["role"] == "patient"
+    ]
+    doctors = [
+        user for user in WALLET_USERS_BY_ADDRESS.values() if user["role"] == "doctor"
+    ]
     return {
         "api": "running",
         "blockchain_connected": connected,
@@ -504,6 +566,11 @@ def health():
         "contract_address": CONTRACT_ADDRESS,
         "patient_address": PATIENT_ADDRESS,
         "doctor_address": DOCTOR_ADDRESS,
+        "patient_addresses": [user["wallet_address"] for user in patients],
+        "doctors": [
+            {"username": user["username"], "address": user["wallet_address"]}
+            for user in doctors
+        ],
     }
 
 
@@ -598,11 +665,11 @@ def confirm_record_registration(
     if (
         not receipt.get("to")
         or Web3.to_checksum_address(receipt["to"]) != CONTRACT_ADDRESS
-        or receipt["from"].lower() != PATIENT_ADDRESS.lower()
+        or receipt["from"].lower() != user["wallet_address"].lower()
     ):
         raise HTTPException(
             status_code=400,
-            detail="Transaction must register this record from the configured patient wallet.",
+            detail="Transaction must register this record from the patient wallet used for sign-in.",
         )
 
     try:
@@ -617,7 +684,7 @@ def confirm_record_registration(
             event
             for event in events
             if bytes(event["args"]["recordId"]) == expected_record_id
-            and event["args"]["patient"].lower() == PATIENT_ADDRESS.lower()
+            and event["args"]["patient"].lower() == user["wallet_address"].lower()
             and bytes(event["args"]["fingerprint"]) == expected_fingerprint
         ),
         None,
@@ -686,6 +753,7 @@ def grant_consent(request: GrantInput, user: dict = Depends(require_role("patien
     require_chain()
     record_id = require_patient_owns_record(request.record_id, user["username"])
     purpose = request.purpose.strip()
+    doctor_address = resolve_doctor_address(request.doctor_address)
     latest_block = web3.eth.get_block("latest")
     expires_at = int(latest_block["timestamp"]) + request.expires_in_hours * 3600
 
@@ -693,7 +761,7 @@ def grant_consent(request: GrantInput, user: dict = Depends(require_role("patien
         "status": "ready",
         "record_id": record_id,
         "purpose": purpose,
-        "doctor": DOCTOR_ADDRESS,
+        "doctor": doctor_address,
         "expires_at": expires_at,
     }
 
@@ -702,16 +770,22 @@ def grant_consent(request: GrantInput, user: dict = Depends(require_role("patien
 def revoke_consent(request: AccessInput, user: dict = Depends(require_role("patient"))):
     require_chain()
     record_id = require_patient_owns_record(request.record_id, user["username"])
+    doctor_address = resolve_doctor_address(request.doctor_address)
     return {
         "status": "ready",
         "record_id": record_id,
         "purpose": request.purpose.strip(),
-        "doctor": DOCTOR_ADDRESS,
+        "doctor": doctor_address,
     }
 
 
 @app.get("/api/consents/status")
-def get_consent_status(record_id: str, purpose: str, user: dict = Depends(get_current_user)):
+def get_consent_status(
+    record_id: str,
+    purpose: str,
+    doctor_address: str | None = None,
+    user: dict = Depends(get_current_user),
+):
     """Report the latest consent decision from contract events."""
     require_chain()
     record_bytes = parse_record_id(record_id)
@@ -719,6 +793,12 @@ def get_consent_status(record_id: str, purpose: str, user: dict = Depends(get_cu
     purpose_text = purpose.strip()
     if not purpose_text:
         raise HTTPException(status_code=400, detail="Purpose is required")
+
+    target_doctor = (
+        user["wallet_address"]
+        if user["role"] == "doctor"
+        else resolve_doctor_address(doctor_address)
+    )
 
     row = db_one(
         "SELECT owner_username FROM records WHERE record_id = ?",
@@ -738,7 +818,7 @@ def get_consent_status(record_id: str, purpose: str, user: dict = Depends(get_cu
             args = log["args"]
             if (
                 bytes(args["recordId"]) == record_bytes
-                and args["doctor"].lower() == DOCTOR_ADDRESS.lower()
+                and args["doctor"].lower() == target_doctor.lower()
                 and bytes(args["purpose"]) == bytes(purpose_hash)
             ):
                 relevant_events.append((log, event_name))
@@ -747,7 +827,7 @@ def get_consent_status(record_id: str, purpose: str, user: dict = Depends(get_cu
         return {
             "record_id": record_id,
             "purpose": purpose_text,
-            "doctor": DOCTOR_ADDRESS,
+            "doctor": target_doctor,
             "status": "not_granted",
             "is_active": False,
             "expires_at": None,
@@ -770,7 +850,7 @@ def get_consent_status(record_id: str, purpose: str, user: dict = Depends(get_cu
     return {
         "record_id": record_id,
         "purpose": purpose_text,
-        "doctor": DOCTOR_ADDRESS,
+        "doctor": target_doctor,
         "status": status,
         "is_active": status == "active",
         "expires_at": expires_at,
@@ -816,7 +896,7 @@ def request_access(
     if (
         not receipt.get("to")
         or Web3.to_checksum_address(receipt["to"]) != CONTRACT_ADDRESS
-        or receipt["from"].lower() != DOCTOR_ADDRESS.lower()
+        or receipt["from"].lower() != user["wallet_address"].lower()
     ):
         raise HTTPException(
             status_code=400,
@@ -833,7 +913,7 @@ def request_access(
             event
             for event in events
             if bytes(event["args"]["recordId"]) == record_bytes
-            and event["args"]["doctor"].lower() == DOCTOR_ADDRESS.lower()
+            and event["args"]["doctor"].lower() == user["wallet_address"].lower()
             and bytes(event["args"]["purpose"]) == bytes(purpose_hash)
         ),
         None,
@@ -900,7 +980,7 @@ def get_audit(user: dict = Depends(get_current_user)):
             event_type = getattr(contract.events, event_name)
             for log in event_type().get_logs(from_block=0, to_block="latest"):
                 args = log["args"]
-                if args["doctor"].lower() == DOCTOR_ADDRESS.lower():
+                if args["doctor"].lower() == user["wallet_address"].lower():
                     visible_record_ids.add(
                         Web3.to_hex(args["recordId"]).lower()
                     )
