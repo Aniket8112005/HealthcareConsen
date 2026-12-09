@@ -116,10 +116,93 @@ DEMO_USERS = {
     },
 }
 
-encryption_key = base64.urlsafe_b64decode(required_env("RECORD_ENCRYPTION_KEY"))
-if len(encryption_key) != 32:
-    raise RuntimeError("RECORD_ENCRYPTION_KEY must decode to 32 bytes")
-cipher = AESGCM(encryption_key)
+def decode_encryption_key(value: str, setting_name: str) -> bytes:
+    try:
+        key = base64.urlsafe_b64decode(value)
+    except (ValueError, TypeError) as error:
+        raise RuntimeError(f"{setting_name} must be a URL-safe base64 key") from error
+    if len(key) != 32:
+        raise RuntimeError(f"{setting_name} must decode to 32 bytes")
+    return key
+
+
+CURRENT_KEY_ID = os.getenv("RECORD_ENCRYPTION_KEY_ID", "v1").strip()
+if not CURRENT_KEY_ID:
+    raise RuntimeError("RECORD_ENCRYPTION_KEY_ID cannot be empty")
+
+master_keys: dict[str, bytes] = {
+    CURRENT_KEY_ID: decode_encryption_key(
+        required_env("RECORD_ENCRYPTION_KEY"), "RECORD_ENCRYPTION_KEY"
+    )
+}
+previous_keys_json = os.getenv("RECORD_ENCRYPTION_PREVIOUS_KEYS", "{}").strip()
+try:
+    previous_keys = json.loads(previous_keys_json)
+except json.JSONDecodeError as error:
+    raise RuntimeError("RECORD_ENCRYPTION_PREVIOUS_KEYS must be a JSON object") from error
+if not isinstance(previous_keys, dict):
+    raise RuntimeError("RECORD_ENCRYPTION_PREVIOUS_KEYS must be a JSON object")
+for key_id, value in previous_keys.items():
+    if not isinstance(key_id, str) or not key_id.strip() or not isinstance(value, str):
+        raise RuntimeError("Previous encryption keys must map non-empty IDs to base64 keys")
+    if key_id in master_keys:
+        raise RuntimeError(f"Encryption key ID {key_id!r} is configured more than once")
+    master_keys[key_id] = decode_encryption_key(
+        value, f"RECORD_ENCRYPTION_PREVIOUS_KEYS[{key_id!r}]"
+    )
+
+master_ciphers = {key_id: AESGCM(key) for key_id, key in master_keys.items()}
+LEGACY_KEY_ID = os.getenv("RECORD_ENCRYPTION_LEGACY_KEY_ID", CURRENT_KEY_ID).strip()
+if LEGACY_KEY_ID not in master_ciphers:
+    raise RuntimeError(
+        "RECORD_ENCRYPTION_LEGACY_KEY_ID must name the current or a previous key"
+    )
+# Keep this alias for legacy test fixtures and any existing internal references.
+cipher = master_ciphers[CURRENT_KEY_ID]
+
+
+def encrypt_record(
+    record_id: bytes, plaintext: bytes
+) -> tuple[bytes, bytes, bytes, bytes, str]:
+    """Encrypt a record with a random data key and wrap that key with the master key."""
+    data_key = secrets.token_bytes(32)
+    data_nonce = secrets.token_bytes(12)
+    key_nonce = secrets.token_bytes(12)
+    encrypted = AESGCM(data_key).encrypt(data_nonce, plaintext, record_id)
+    wrapped_key = master_ciphers[CURRENT_KEY_ID].encrypt(
+        key_nonce, data_key, record_id
+    )
+    return data_nonce, encrypted, key_nonce, wrapped_key, CURRENT_KEY_ID
+
+
+def decrypt_record(record_id: bytes, row: Any) -> bytes:
+    """Decrypt envelope-encrypted rows and retain compatibility with legacy rows."""
+    wrapped_key = row["wrapped_key"]
+    key_nonce = row["key_nonce"]
+    if wrapped_key is None and key_nonce is None:
+        # Legacy reports were encrypted directly with the configured legacy key.
+        record_cipher = master_ciphers[LEGACY_KEY_ID]
+    elif wrapped_key is None or key_nonce is None:
+        raise ValueError("Record key envelope is incomplete")
+    else:
+        try:
+            key_version = row["key_version"]
+        except (KeyError, IndexError):
+            key_version = None
+        key_id = key_version or LEGACY_KEY_ID
+        wrapping_cipher = master_ciphers.get(key_id)
+        if wrapping_cipher is None:
+            raise ValueError(f"Master key {key_id!r} is not configured")
+        data_key = wrapping_cipher.decrypt(
+            bytes(key_nonce), bytes(wrapped_key), record_id
+        )
+        if len(data_key) != 32:
+            raise ValueError("Record data key has an invalid length")
+        record_cipher = AESGCM(data_key)
+
+    return record_cipher.decrypt(
+        bytes(row["nonce"]), bytes(row["ciphertext"]), record_id
+    )
 
 if not ARTIFACT_PATH.exists():
     raise RuntimeError(f"Contract artifact not found: {ARTIFACT_PATH}")
@@ -366,6 +449,9 @@ def initialize_database() -> None:
                 resource_type TEXT NOT NULL,
                 nonce BLOB NOT NULL,
                 ciphertext BLOB NOT NULL,
+                key_nonce BLOB,
+                wrapped_key BLOB,
+                key_version TEXT,
                 salt BLOB NOT NULL,
                 fingerprint BLOB,
                 registered INTEGER NOT NULL DEFAULT 1,
@@ -390,6 +476,12 @@ def initialize_database() -> None:
                 "ALTER TABLE records "
                 "ADD COLUMN registered INTEGER NOT NULL DEFAULT 1"
             )
+        if "key_nonce" not in columns:
+            connection.execute("ALTER TABLE records ADD COLUMN key_nonce BLOB")
+        if "wrapped_key" not in columns:
+            connection.execute("ALTER TABLE records ADD COLUMN wrapped_key BLOB")
+        if "key_version" not in columns:
+            connection.execute("ALTER TABLE records ADD COLUMN key_version TEXT")
 
         connection.execute(
             """
@@ -605,16 +697,17 @@ def create_record(request: RecordInput, user: dict = Depends(require_role("patie
         sort_keys=True,
     ).encode("utf-8")
 
-    nonce = secrets.token_bytes(12)
+    nonce, ciphertext, key_nonce, wrapped_key, key_version = encrypt_record(
+        record_bytes, plaintext
+    )
     salt = secrets.token_bytes(16)
-    ciphertext = cipher.encrypt(nonce, plaintext, record_bytes)
     fingerprint = hashlib.sha256(salt + plaintext).digest()
 
     db_write(
         """
         INSERT INTO records
-            (record_id, patient_id, owner_username, resource_type, nonce, ciphertext, salt, fingerprint, registered, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+            (record_id, patient_id, owner_username, resource_type, nonce, ciphertext, key_nonce, wrapped_key, key_version, salt, fingerprint, registered, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
         """,
         (
             record_id,
@@ -623,6 +716,9 @@ def create_record(request: RecordInput, user: dict = Depends(require_role("patie
             resource_type,
             nonce,
             ciphertext,
+            key_nonce,
+            wrapped_key,
+            key_version,
             salt,
             fingerprint,
             datetime.now(timezone.utc).isoformat(),
@@ -930,11 +1026,7 @@ def request_access(
         raise HTTPException(status_code=403, detail="No active consent; denial logged")
 
     try:
-        plaintext = cipher.decrypt(
-            bytes(row["nonce"]),
-            bytes(row["ciphertext"]),
-            record_bytes,
-        )
+        plaintext = decrypt_record(record_bytes, row)
     except Exception:
         add_audit(record_id, "access_denied", False, "decryption failed", tx_hash)
         raise HTTPException(status_code=409, detail="Record could not be decrypted")

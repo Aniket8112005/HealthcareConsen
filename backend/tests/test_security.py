@@ -4,6 +4,7 @@ import base64
 import asyncio
 import json
 import os
+import secrets
 import sqlite3
 import tempfile
 import unittest
@@ -12,6 +13,7 @@ from urllib.parse import urlencode
 
 from eth_account import Account
 from eth_account.messages import encode_defunct
+from cryptography.exceptions import InvalidTag
 from fastapi import HTTPException
 from fastapi.security import HTTPAuthorizationCredentials
 
@@ -30,6 +32,9 @@ os.environ.update(
         "ADDITIONAL_DOCTOR_WALLET_ADDRESSES": "0x90F79bf6EB2c4f870365E785982E1f101E93b906",
         "DEMO_PATIENT_PASSWORD": "test-patient-password",
         "DEMO_DOCTOR_PASSWORD": "test-doctor-password",
+        "RECORD_ENCRYPTION_KEY_ID": "v1",
+        "RECORD_ENCRYPTION_PREVIOUS_KEYS": "{}",
+        "RECORD_ENCRYPTION_LEGACY_KEY_ID": "v1",
         "RECORD_ENCRYPTION_KEY": base64.urlsafe_b64encode(
             b"0123456789abcdef0123456789abcdef"
         ).decode(),
@@ -37,6 +42,7 @@ os.environ.update(
 )
 
 import main  # noqa: E402  (environment must be configured before importing the app)
+import rotate_record_keys  # noqa: E402
 
 
 def call_api(method, path, *, body=None, token=None):
@@ -208,6 +214,217 @@ class RecordOwnershipSecurityTests(unittest.TestCase):
                 main.require_patient_owns_record(record_id, "patient")
             errors.append((raised.exception.status_code, raised.exception.detail))
         self.assertEqual(errors[0], errors[1])
+
+
+class RecordEncryptionTests(unittest.TestCase):
+    def test_existing_records_table_gets_additive_key_columns(self):
+        original_data_dir = main.DATA_DIR
+        original_db_path = main.DB_PATH
+        with tempfile.TemporaryDirectory(prefix="careledger-migration-test-") as folder:
+            test_dir = Path(folder)
+            main.DATA_DIR = test_dir
+            main.DB_PATH = test_dir / "legacy.sqlite3"
+            try:
+                connection = sqlite3.connect(main.DB_PATH)
+                try:
+                    connection.execute(
+                        "CREATE TABLE records ("
+                        "record_id TEXT PRIMARY KEY, patient_id TEXT NOT NULL, "
+                        "owner_username TEXT NOT NULL DEFAULT 'patient', "
+                        "resource_type TEXT NOT NULL, nonce BLOB NOT NULL, "
+                        "ciphertext BLOB NOT NULL, salt BLOB NOT NULL, "
+                        "fingerprint BLOB, registered INTEGER NOT NULL DEFAULT 1, "
+                        "created_at TEXT NOT NULL)"
+                    )
+                    connection.commit()
+                finally:
+                    connection.close()
+
+                main.initialize_database()
+                connection = sqlite3.connect(main.DB_PATH)
+                try:
+                    columns = {
+                        row[1]
+                        for row in connection.execute("PRAGMA table_info(records)")
+                    }
+                finally:
+                    connection.close()
+                self.assertIn("key_nonce", columns)
+                self.assertIn("wrapped_key", columns)
+                self.assertIn("key_version", columns)
+            finally:
+                main.DATA_DIR = original_data_dir
+                main.DB_PATH = original_db_path
+
+    def test_each_record_uses_an_independent_wrapped_data_key(self):
+        first_id = bytes.fromhex("51" * 32)
+        second_id = bytes.fromhex("52" * 32)
+        plaintext = b'{"resourceType":"DiagnosticReport"}'
+
+        first_envelope = main.encrypt_record(first_id, plaintext)
+        second_envelope = main.encrypt_record(second_id, plaintext)
+
+        self.assertNotEqual(first_envelope[3], second_envelope[3])
+        self.assertEqual(
+            main.decrypt_record(first_id, {
+                "nonce": first_envelope[0],
+                "ciphertext": first_envelope[1],
+                "key_nonce": first_envelope[2],
+                "wrapped_key": first_envelope[3],
+                "key_version": first_envelope[4],
+            }),
+            plaintext,
+        )
+        self.assertEqual(
+            main.decrypt_record(second_id, {
+                "nonce": second_envelope[0],
+                "ciphertext": second_envelope[1],
+                "key_nonce": second_envelope[2],
+                "wrapped_key": second_envelope[3],
+                "key_version": second_envelope[4],
+            }),
+            plaintext,
+        )
+
+    def test_envelope_is_bound_to_its_record_id(self):
+        record_id = bytes.fromhex("61" * 32)
+        other_record_id = bytes.fromhex("62" * 32)
+        nonce, ciphertext, key_nonce, wrapped_key, key_version = main.encrypt_record(
+            record_id, b"synthetic record"
+        )
+
+        with self.assertRaises(InvalidTag):
+            main.decrypt_record(other_record_id, {
+                "nonce": nonce,
+                "ciphertext": ciphertext,
+                "key_nonce": key_nonce,
+                "wrapped_key": wrapped_key,
+                "key_version": key_version,
+            })
+
+    def test_legacy_records_encrypted_with_master_key_remain_readable(self):
+        record_id = bytes.fromhex("71" * 32)
+        plaintext = b'{"legacy":true}'
+        nonce = secrets.token_bytes(12)
+        row = {
+            "nonce": nonce,
+            "ciphertext": main.cipher.encrypt(nonce, plaintext, record_id),
+            "key_nonce": None,
+            "wrapped_key": None,
+            "key_version": None,
+        }
+
+        self.assertEqual(main.decrypt_record(record_id, row), plaintext)
+
+    def test_tampering_with_wrapped_data_key_is_rejected(self):
+        record_id = bytes.fromhex("81" * 32)
+        nonce, ciphertext, key_nonce, wrapped_key, key_version = main.encrypt_record(
+            record_id, b"synthetic record"
+        )
+        corrupted_key = bytearray(wrapped_key)
+        corrupted_key[0] ^= 1
+
+        with self.assertRaises(InvalidTag):
+            main.decrypt_record(record_id, {
+                "nonce": nonce,
+                "ciphertext": ciphertext,
+                "key_nonce": key_nonce,
+                "wrapped_key": bytes(corrupted_key),
+                "key_version": key_version,
+            })
+
+    def test_rotation_dry_run_then_apply_rewraps_legacy_and_current_records(self):
+        original_current_id = main.CURRENT_KEY_ID
+        original_legacy_id = main.LEGACY_KEY_ID
+        original_keys = main.master_keys.copy()
+        original_ciphers = main.master_ciphers.copy()
+        original_cipher = main.cipher
+        old_key = main.master_keys[original_current_id]
+        new_key = b"fedcba9876543210fedcba9876543210"
+        record_plaintexts = {
+            "0x" + "91" * 32: b'{"legacy":true}',
+            "0x" + "92" * 32: b'{"envelope":true}',
+        }
+
+        with tempfile.TemporaryDirectory(prefix="careledger-key-rotation-") as folder:
+            database = Path(folder) / "healthcare.sqlite3"
+            connection = sqlite3.connect(database)
+            connection.execute(
+                "CREATE TABLE records (record_id TEXT PRIMARY KEY, nonce BLOB, "
+                "ciphertext BLOB, key_nonce BLOB, wrapped_key BLOB, key_version TEXT)"
+            )
+            legacy_id = bytes.fromhex("91" * 32)
+            legacy_nonce = secrets.token_bytes(12)
+            connection.execute(
+                "INSERT INTO records VALUES (?, ?, ?, NULL, NULL, NULL)",
+                (
+                    "0x" + legacy_id.hex(),
+                    legacy_nonce,
+                    main.master_ciphers[original_current_id].encrypt(
+                        legacy_nonce, record_plaintexts["0x" + legacy_id.hex()], legacy_id
+                    ),
+                ),
+            )
+            enveloped_id = bytes.fromhex("92" * 32)
+            nonce, ciphertext, key_nonce, wrapped_key, version = main.encrypt_record(
+                enveloped_id, record_plaintexts["0x" + enveloped_id.hex()]
+            )
+            connection.execute(
+                "INSERT INTO records VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    "0x" + enveloped_id.hex(), nonce, ciphertext,
+                    key_nonce, wrapped_key, version,
+                ),
+            )
+            connection.commit()
+            connection.close()
+
+            try:
+                main.CURRENT_KEY_ID = "v2-test"
+                main.LEGACY_KEY_ID = original_current_id
+                main.master_keys = {
+                    original_current_id: old_key,
+                    "v2-test": new_key,
+                }
+                main.master_ciphers = {
+                    key_id: main.AESGCM(key)
+                    for key_id, key in main.master_keys.items()
+                }
+                main.cipher = main.master_ciphers[main.CURRENT_KEY_ID]
+
+                preview = rotate_record_keys.rotate_database(database)
+                self.assertEqual(preview["records_to_rotate"], 2)
+                self.assertFalse(preview["backup_path"])
+
+                result = rotate_record_keys.rotate_database(database, apply=True)
+                self.assertEqual(result["records_rotated"], 2)
+                self.assertTrue(Path(result["backup_path"]).is_file())
+
+                # After successful rewrap, the retired key can be removed.
+                main.master_keys = {"v2-test": new_key}
+                main.master_ciphers = {"v2-test": main.AESGCM(new_key)}
+                main.LEGACY_KEY_ID = "v2-test"
+                connection = sqlite3.connect(database)
+                try:
+                    connection.row_factory = sqlite3.Row
+                    rotated_rows = connection.execute(
+                        "SELECT * FROM records ORDER BY record_id"
+                    ).fetchall()
+                finally:
+                    connection.close()
+                for row in rotated_rows:
+                    self.assertEqual(row["key_version"], "v2-test")
+                    record_id = bytes.fromhex(row["record_id"][2:])
+                    self.assertEqual(
+                        main.decrypt_record(record_id, row),
+                        record_plaintexts[row["record_id"]],
+                    )
+            finally:
+                main.CURRENT_KEY_ID = original_current_id
+                main.LEGACY_KEY_ID = original_legacy_id
+                main.master_keys = original_keys
+                main.master_ciphers = original_ciphers
+                main.cipher = original_cipher
 
 
 class ApiIntegrationSecurityTests(unittest.TestCase):

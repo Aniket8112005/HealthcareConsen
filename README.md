@@ -22,7 +22,9 @@ CareLedger is a local academic prototype that demonstrates how a patient can gra
 - **Frontend:** React and Vite. Provides the home page and separate record, permission, and access screens.
 - **Backend:** Python, FastAPI, Web3.py, and SQLite. Encrypts records, checks permissions, and communicates with the contract.
 - **Smart contract:** Solidity `PatientConsent`. Stores record fingerprints and consent decisions on the local chain.
-- **Storage:** The encrypted report is stored locally. The blockchain stores consent decisions and record fingerprints, not the readable report.
+- **Storage:** Each new report is encrypted with its own random data key. SQLite stores the encrypted report and a wrapped data key; `RECORD_ENCRYPTION_KEY` protects the wrapped keys. Existing reports encrypted before this update remain readable. The blockchain stores consent decisions and record fingerprints, not the readable report.
+
+Record data keys carry a master-key version in SQLite. The backend can temporarily keep previous master keys in its private environment configuration so records can be rewrapped during a key rotation.
 
 ## Run locally
 
@@ -125,7 +127,33 @@ From the `backend` folder, activate the virtual environment and run:
 python -m unittest discover -s tests -v
 ```
 
-These checks use a temporary SQLite database and test-only credentials. They cover HTTP login and wallet challenge routes, replay protection, role and wallet claims in login tokens, patient record ownership, and consistent responses for missing or non-owned records. They do not change the normal `backend/data/healthcare.db` or require a running Hardhat node.
+These checks use a temporary SQLite database and test-only credentials. They cover HTTP login and wallet challenge routes, replay protection, role and wallet claims in login tokens, patient record ownership, envelope-key tampering, legacy-record compatibility, key rotation, and consistent responses for missing or non-owned records. They do not change the normal `backend/data/healthcare.db` or require a running Hardhat node.
+
+## Rotate the record-encryption master key
+
+The rotation script is a dry run unless `--apply` is supplied. Stop the backend before rotating. Keep the old key private until the rotation completes.
+
+1. Generate a new URL-safe key in the activated backend virtual environment:
+
+   ```bash
+   python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+   ```
+
+2. In your private `backend/.env`, set `RECORD_ENCRYPTION_KEY` to the new value and `RECORD_ENCRYPTION_KEY_ID` to a new ID, such as `v2`. Keep the former key in `RECORD_ENCRYPTION_PREVIOUS_KEYS` as a JSON object, for example `{"v1":"<old-base64-key>"}`, and set `RECORD_ENCRYPTION_LEGACY_KEY_ID=v1`. Do not paste actual keys into GitHub or chat.
+3. From the `backend` folder with `.venv` activated, preview the operation:
+
+   ```bash
+   python rotate_record_keys.py
+   ```
+
+4. If the preview completes and reports the expected record count, apply it:
+
+   ```bash
+   python rotate_record_keys.py --apply
+   ```
+
+   The script creates a SQLite backup before writing and re-encrypts rows in a transaction. If any record cannot be decrypted, it stops without applying partial changes.
+5. After a successful rotation, remove the former key from `RECORD_ENCRYPTION_PREVIOUS_KEYS`, set `RECORD_ENCRYPTION_LEGACY_KEY_ID` to the new ID, keep the new key and ID, then restart the backend. Retain the backup securely until you verify the app can access existing records.
 
 ## Performance evaluation
 
@@ -151,6 +179,7 @@ Detailed results are saved in `backend/data/benchmark_results.csv` and `backend/
 - Use synthetic data only. Do not enter real medical or personal information.
 - The report is FHIR-inspired for demonstration; it is not validated as a complete clinical FHIR implementation.
 - Local test account keys and the encryption key are for this demo only. Never reuse them with real funds or real patient data.
+- The backend master encryption key can unwrap every record key. Per-record keys do not protect records from a compromised backend or master key; production use needs a managed key service, key rotation, and an independent security review.
 - Local SQLite records are encrypted, but this prototype has not undergone a security audit and is not suitable for clinical use.
 
 ## Project evidence
