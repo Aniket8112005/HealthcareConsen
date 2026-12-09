@@ -117,6 +117,16 @@ npx hardhat test
 
 The PatientConsent tests cover record registration, patient-only grant/revoke, doctor and purpose scoping, revoked or expired consent, and access-attempt events. They run on an isolated simulated chain and do not modify the running local Hardhat node.
 
+## Automated backend security checks
+
+From the `backend` folder, activate the virtual environment and run:
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+These checks use a temporary SQLite database and test-only credentials. They cover wallet challenge replay protection, role and wallet claims in login tokens, patient record ownership, and consistent responses for missing or non-owned records. They do not change the normal `backend/data/healthcare.db`.
+
 ## Performance evaluation
 
 The following five-run measurements were collected on a local Hardhat chain. Write-operation times include the local API and transaction confirmation. For five samples, the reported p95 equals the slowest observed sample; it should be treated as the observed maximum rather than a stable percentile.
@@ -137,7 +147,7 @@ Detailed results are saved in `backend/data/benchmark_results.csv` and `backend/
 ## Limitations and safe use
 
 - This is a local academic prototype using a Hardhat development chain, not a production network.
-- Patient and doctor roles use configured local demo accounts. Full user authentication and wallet-based role management are not implemented.
+- Sign-in is limited to configured demo usernames/passwords or enrolled wallet addresses. There is no self-service account enrollment or production identity provider.
 - Use synthetic data only. Do not enter real medical or personal information.
 - The report is FHIR-inspired for demonstration; it is not validated as a complete clinical FHIR implementation.
 - Local test account keys and the encryption key are for this demo only. Never reuse them with real funds or real patient data.

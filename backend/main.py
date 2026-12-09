@@ -26,8 +26,8 @@ from web3 import Web3
 
 BASE_DIR = Path(__file__).resolve().parent
 PROJECT_DIR = BASE_DIR.parent
-DATA_DIR = BASE_DIR / "data"
-DB_PATH = DATA_DIR / "healthcare.db"
+DATA_DIR = Path(os.getenv("CARELEDGER_DATA_DIR", BASE_DIR / "data"))
+DB_PATH = Path(os.getenv("CARELEDGER_DB_PATH", DATA_DIR / "healthcare.db"))
 ARTIFACT_PATH = (
     PROJECT_DIR
     / "artifacts"
